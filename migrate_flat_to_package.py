@@ -9,23 +9,32 @@ deploy (serial, port free):
 deploy (device in the field, over WebREPL):
     python webrepl_cli.py -p <pw> migrate_flat_to_package.py <ip>:/migrate_flat_to_package.py
 
-run it on the device:
-    from machine import Timer; [Timer(i).deinit() for i in range(4)]   # FIRST, see below
+run it on the device (preferably via migrate_flat_to_package.sh, which does all of
+this for you):
+    <QUIESCE one-liner from migrate_flat_to_package.sh>   # FIRST, see below
     import migrate_flat_to_package
 
+Alternatively, flash boot.maintenance.py / main.maintenance.py as /boot.py and /main.py
+and reset: the device then comes up with wifi + WebREPL only, no timers, no
+watchdog - and the quiescing below is unnecessary.
+
 On a device that is still running the old install, kill the timers by hand before
-importing. Two reasons, and neither can be solved from inside this script:
+importing - and re-arm a watchdog feeder in the same line, otherwise the old
+install's 30s WDT (fed only from those timers) resets the device before you get
+to the import. That is what the QUIESCE one-liner does. Two reasons for killing
+the timers, and neither can be solved from inside this script:
   - the measure-callback fires every 10s, logs into the very session you are
     typing into, and corrupts the pasted line ("SyntaxError: invalid syntax for
     integer with base 10")
   - that same callback goes measure -> publish -> ensure_wifi_catch_reset(), which
     resets the device 60s later, right in the middle of the migration
-Over serial the raw REPL avoids the corruption, so this works too and is safer:
-    mpremote connect /dev/ttyUSB0 exec "from machine import Timer
-    [Timer(i).deinit() for i in range(4)]"
+Over serial the raw REPL avoids the corruption, so that is the safer transport.
 
 The script is idempotent enough to be restarted after an abort: as long as the
 rescue boot.py is in place, the device comes back up with wifi and WebREPL.
+Note that migrate() runs at import time: after an abort in the same session a
+second "import migrate_flat_to_package" is a no-op while the module is still
+cached - run "del sys.modules['migrate_flat_to_package']" first, or reset.
 """
 
 import json
@@ -40,7 +49,10 @@ import sys
 # in that case this value wins.
 MIP_INDEX: str = ""
 PACKAGE: str = "micropysensorbase"
-SELF_PATH: str = "/migrate_flat_to_package.py"
+# the host driver uploads the precompiled .mpy (compiling the source on the
+# device needs more heap than a running old install leaves); a manual deploy
+# may still use the .py - both are kept during the run and removed at the end
+SELF_PATHS: tuple = ("/migrate_flat_to_package.py", "/migrate_flat_to_package.mpy")
 WIFI_TIMEOUT_S: int = 30
 RESET_WHEN_DONE: bool = True
 
@@ -117,9 +129,14 @@ try:
                 continue
             print("RESCUE-BOOT round", _round, "connecting to", _w["SSID"])
             try:
+                _wl.disconnect()
+            except Exception:
+                pass
+            try:
                 _wl.connect(_w["SSID"], _w["password"])
             except Exception as _cex:
                 print("RESCUE-BOOT connect() failed:", _cex)
+                continue
             for _i in range(30):
                 if _wl.isconnected():
                     break
@@ -255,7 +272,7 @@ def _rearm_wdt_feeder() -> None:
     The callback does nothing but feed: no network path, no micropython.schedule(),
     so it cannot reset the device the way a measure callback would.
 
-    The deinit above also kills whatever feeder the calling shell armed, so this
+    The deinit in quiesce_old_install() also kills whatever feeder the calling shell armed, so this
     has to restore one unconditionally - see the QUIESCE one-liner in
     migrate_flat_to_package.sh.
     """
@@ -301,6 +318,18 @@ def _rearm_wdt_feeder() -> None:
 
     holder.append(wdt)
     print("  Timer(0) feeds the watchdog for the rest of the migration")
+
+    # Publish the handle where the host's QUIESCE one-liner looks first (the
+    # repl globals). Otherwise a second run in the same boot - after an aborted
+    # migration - deinits this feeder, finds no WATCHDOG, arms none, and the
+    # wdt resets the device 30s later (seen on hydrostatic0). __main__ is a
+    # built-in module in MicroPython and *is* the repl globals.
+    try:
+        import __main__  # type: ignore[import-not-found]
+
+        __main__.WATCHDOG = wdt  # type: ignore[attr-defined]
+    except Exception as ex:
+        print("  could not publish WATCHDOG to the repl globals:", ex)
 
 
 def quiesce_old_install() -> None:
@@ -386,7 +415,17 @@ def connect_wifi(cfg: dict, timeout_s: int = WIFI_TIMEOUT_S) -> bool:
             continue
 
         print("  connecting to", w["SSID"], "...")
-        wlan.connect(w["SSID"], w["password"])
+        # a previous slot may still be mid-connect; connect() on top of that
+        # raises "Wifi Internal Error" - and we are past the cleanup by now
+        try:
+            wlan.disconnect()
+        except Exception:
+            pass
+        try:
+            wlan.connect(w["SSID"], w["password"])
+        except Exception as ex:
+            print("  connect() failed:", ex)
+            continue
         for _ in range(timeout_s):
             if wlan.isconnected():
                 print("  connected:", wlan.ifconfig()[0])
@@ -459,6 +498,9 @@ def umqtt_supports_timeout() -> bool:
 
 
 def migrate() -> None:
+    import gc
+
+    gc.collect()
     print("=" * 62)
     print("migration flat -> package")
     print("=" * 62)
@@ -497,7 +539,7 @@ def migrate() -> None:
     print("  ", write_file("/boot.py", RESCUE_BOOT), "bytes")
 
     print("\n[4/10] cleaning up /")
-    keep: set = {"boot.py", "esp32config.json", "esp32config.local.json", SELF_PATH[1:]}
+    keep: set = {"boot.py", "esp32config.json", "esp32config.local.json"} | {p[1:] for p in SELF_PATHS}
     removed: list = cleanup_root(keep)
     print("  removed:", len(removed), "files")
     print("  remaining:", sorted(os.listdir("/")))
@@ -538,9 +580,10 @@ def migrate() -> None:
     else:
         print("  umqtt.simple: connect(timeout=) is supported")
 
-    if _exists(SELF_PATH):
-        os.remove(SELF_PATH)
-        print("  migration script removed")
+    for path in SELF_PATHS:
+        if _exists(path):
+            os.remove(path)
+            print("  migration script removed:", path)
 
     print("\n[10/10] done. /:", sorted(os.listdir("/")))
 
