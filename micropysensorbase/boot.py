@@ -57,7 +57,7 @@ import io
 
 if not config.DISABLE_INET:
     from . import wifi
-    wifi.ensure_wifi()
+    wifi.ensure_wifi_catch_reset()
     wifi.start_web_repl()
 
     try:

@@ -157,6 +157,7 @@
     },
 
     "forcerestart_after_running_seconds": 86400,
+    "wifi_connect_timeout_s": 600,
 
     "aabbccddeeff55": {
         "hostname": "somehostname"

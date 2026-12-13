@@ -49,6 +49,7 @@ else:
 msgtimer: Timer = Timer(0)
 measuretimer: Timer = Timer(1)
 reboottimer: Timer = Timer(2)
+reboothardtimer: Timer = Timer(3)
 # esp32: four hardware-timers available
 
 lock: _thread.LockType | config.DummyLock = config.DummyLock(name="main", loglevel=logging.INFO)
@@ -56,6 +57,10 @@ WATCHDOG: WDT|None = None
 
 def reboot_callback(_: object=None) -> None:
     micropython.schedule(reboot_trigger, None)
+
+
+def reboot_hard_callback(_: object=None) -> None:
+    machine.reset()
 
 
 def reboot_trigger(_: object=None) -> None:
@@ -266,6 +271,16 @@ def setup() -> None:
             mode=machine.Timer.ONE_SHOT,
             callback=reboot_callback,
         )
+        # Rückfall, falls der geplante reboot_trigger nie drankommt (Scheduler durch eine hängende geplante Funktion blockiert)
+        try:
+            reboothardtimer.init(
+                period=(config.get_config_data_int(config.data, "forcerestart_after_running_seconds") + 300) * 1_000,
+                mode=machine.Timer.ONE_SHOT,
+                callback=reboot_hard_callback,
+                hard=True,  # type: ignore[call-arg]
+            )
+        except TypeError as ex:
+            logger.error(f"hard reboot timer not available: {ex}")
 
     # tim2 = Timer(-1)
     # tim2.init(period=30000, mode=Timer.PERIODIC, callback=lambda t: mqttclient.ping())

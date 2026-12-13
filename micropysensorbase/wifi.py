@@ -86,18 +86,32 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     # global data
     global wlan, wlan_scanlist, boot_ssd_enabled
 
-    ret: tuple | None = None if not wlan.isconnected else wlan.ifconfig()
+    ret: tuple | None = None if not wlan.isconnected() else wlan.ifconfig()
 
     if watchdog:
         watchdog.feed()
 
+    # 0 = ohne Frist (altes Verhalten); sonst gibt ensure_wifi None zurück und ensure_wifi_catch_reset setzt zurück
+    timeout_s: int = config.get_config_data_int(config.data, "wifi_connect_timeout_s") if "wifi_connect_timeout_s" in config.data else 600
+    started_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
+
     while not wlan.isconnected():
+        attempted: bool = False
         for w in wlan_scanlist:
             if wlan.isconnected():
                 break
 
+            if timeout_s > 0 and time.ticks_diff(time.ticks_ms(), started_ms) > timeout_s * 1000:  # type: ignore[attr-defined]
+                logger.error(f"no WIFI after {timeout_s}s, giving up")
+                return None
+
             if w not in config.data:
                 continue
+
+            retries: int = config.get_config_data_int(config.get_config_data_dict(config.data, w), "retries")
+            if retries <= 0:
+                continue
+            attempted = True
 
             _bssid = None
             _bestrssi = None
@@ -135,7 +149,6 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
                 logger.error(str(exx))
 
             pw: str = config.get_config_data_str(config.get_config_data_dict(config.data, w), "password")
-            retries: int = config.get_config_data_int(config.get_config_data_dict(config.data, w), "retries")
 
             wlan.connect(apssid, pw, bssid=_bssid)
             for _ in range(retries):
@@ -162,6 +175,12 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
             else:
                 logger.info("disonnecting WIFI")
                 wlan.disconnect()
+
+        if not attempted:
+            logger.error("no WIFI slot with retries > 0")
+            if watchdog:
+                watchdog.feed()
+            time.sleep(1)  # type: ignore[attr-defined]
 
     return ret
 
