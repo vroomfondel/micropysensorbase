@@ -451,8 +451,9 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
     if DISABLE_INET:
         return
 
-    wifi.ensure_wifi_catch_reset(reset_if_wifi_fails=True)
-    mqttwrap.ensure_mqtt_catch_reset(reset_if_mqtt_fails=True)
+    # with the watchdog: waiting for wifi (retries x 1 s per slot) can take longer than its 30 s
+    wifi.ensure_wifi_catch_reset(reset_if_wifi_fails=True, watchdog=WATCHDOG)
+    mqttwrap.ensure_mqtt_catch_reset(reset_if_mqtt_fails=True, watchdog=WATCHDOG)
 
     timestring: str = time.getisotimenow()
 
@@ -470,7 +471,8 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
             msg=msgd,
             retain=True,
             qos=1,
-            reset_if_mqtt_fails=True
+            reset_if_mqtt_fails=True,
+            watchdog=WATCHDOG,
         )
 
         msgd = mqttwrap.value_to_mqtt_string(value=data.busvoltage, created_at=timestring)
@@ -482,7 +484,8 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
             msg=msgd,
             retain=True,
             qos=1,
-            reset_if_mqtt_fails=True
+            reset_if_mqtt_fails=True,
+            watchdog=WATCHDOG,
         )
 
         msgd = mqttwrap.value_to_mqtt_string(value=data.to_dict(), created_at=timestring)
@@ -494,7 +497,8 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
             msg=msgd,
             retain=True,
             qos=1,
-            reset_if_mqtt_fails=True
+            reset_if_mqtt_fails=True,
+            watchdog=WATCHDOG,
         )
     elif isinstance(data, DHTREADDATA):
         msgd = mqttwrap.value_to_mqtt_string(value=data.temperature, created_at=timestring)
@@ -506,7 +510,8 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
             msg=msgd,
             retain=True,
             qos=1,
-            reset_if_mqtt_fails=True
+            reset_if_mqtt_fails=True,
+            watchdog=WATCHDOG,
         )
 
         msgd = mqttwrap.value_to_mqtt_string(value=data.humidity, created_at=timestring)
@@ -518,7 +523,8 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
             msg=msgd,
             retain=True,
             qos=1,
-            reset_if_mqtt_fails=True
+            reset_if_mqtt_fails=True,
+            watchdog=WATCHDOG,
         )
 
         msgd = mqttwrap.value_to_mqtt_string(value=data.to_dict(), created_at=timestring)
@@ -530,7 +536,8 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
             msg=msgd,
             retain=True,
             qos=1,
-            reset_if_mqtt_fails=True
+            reset_if_mqtt_fails=True,
+            watchdog=WATCHDOG,
         )
 
     gc.collect()

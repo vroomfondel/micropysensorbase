@@ -35,7 +35,8 @@ class MQTTClientSimple(umqtt.simple.MQTTClient):
         assert self.sock is not None
 
         res = self.sock.read(1)
-        self.sock.setblocking(True)
+        # not setblocking(True): that clears the timeout and a stalled read blocks forever
+        self.sock.settimeout(_sock_timeout_s)
         if res is None:
             return None  # type: ignore
         if res == b"":
@@ -80,6 +81,35 @@ lock: _thread.LockType | config.DummyLock = config.DummyLock(name="mqttwrap", lo
 if config.ENABLE_LOCK:
     lock = _thread.allocate_lock()
 
+# Everything runs in ONE thread (timer callbacks via micropython.schedule). If the lock is
+# already held here, it is held by ourselves - a call nested into a blocking socket read, or
+# a lock that was never released. Waiting would wait forever (seen on hydrostatic3: frozen
+# in ensure_mqtt_connect "before trying to get lock" until the watchdog reset the node).
+# So never wait: skip the call, log who holds the lock, and reset only if it stays held.
+_lock_owner: str | None = None
+_lock_skips: int = 0
+LOCK_MAX_SKIPS: int = 40  # ~2 min at the 3 s check_msgs period
+
+
+def _acquire_lock(who: str) -> bool:
+    global _lock_owner, _lock_skips
+    if lock.acquire(False):
+        _lock_owner = who
+        _lock_skips = 0
+        return True
+    _lock_skips += 1
+    logger.warning(f"{who}: mqtt lock held by {_lock_owner} - skipping ({_lock_skips}x)")
+    if _lock_skips > LOCK_MAX_SKIPS:
+        logger.error(f"mqtt lock held by {_lock_owner} for {_lock_skips} calls - resetting")
+        machine.reset()
+    return False
+
+
+def _release_lock() -> None:
+    global _lock_owner
+    _lock_owner = None
+    lock.release()
+
 TELE_PERIOD: int = 60
 
 last_status_gmt: float | None = None
@@ -99,6 +129,10 @@ _controlfeed: str | None = None
 # mosquitto.qos_max caps the qos of every publish_one (0: never wait for a PUBACK - on a weak
 # link the blocking wait in umqtt.simple can hang until the watchdog resets the node)
 _qos_max: int = 2
+# timeout for every read/write on the mqtt socket (mosquitto.socket_timeout_s)
+_sock_timeout_s: float = 20.0
+if "socket_timeout_s" in config.get_config_data_dict(config.data, "mosquitto"):
+    _sock_timeout_s = float(config.get_config_data_int(config.get_config_data_dict(config.data, "mosquitto"), "socket_timeout_s"))
 if "qos_max" in config.get_config_data_dict(config.data, "mosquitto"):
     _qos_max = config.get_config_data_int(config.get_config_data_dict(config.data, "mosquitto"), "qos_max")
 _received_commands: list[tuple[int, str, str | None]] = []
@@ -177,7 +211,9 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
         watchdog.feed()
 
     logger.debug("mqttwrap.py::ensure_mqtt_connect::before trying to get lock...")
-    with lock:
+    if not _acquire_lock("ensure_mqtt_connect"):
+        return
+    try:
         logger.debug("mqttwrap.py::ensure_mqtt_connect::AFTER trying to get lock...")
 
         if watchdog:
@@ -225,6 +261,7 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
                 logger.debug("mqttwrap.py::ensure_mqtt_connect::umqtt.simple without timeout-param -> retrying without it")
                 _mqttclient.connect(clean_session=True)
             logger.debug("mqttwrap.py::ensure_mqtt_connect::after call to .connect()")
+            _mqttclient.sock.settimeout(_sock_timeout_s)  # type: ignore
 
             if watchdog:
                 watchdog.feed()
@@ -240,6 +277,8 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
             _mqttclient.subscribe(
                 topic=_controlfeed
             )
+    finally:
+        _release_lock()
 
     if watchdog:
         watchdog.feed()
@@ -249,6 +288,17 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
 
     if watchdog:
         watchdog.feed()
+
+
+def drop_client() -> None:
+    """close the socket; the next ensure_mqtt_connect() builds a new client"""
+    global _mqttclient
+    try:
+        if _mqttclient is not None and _mqttclient.sock is not None:
+            _mqttclient.sock.close()
+    except Exception:
+        pass
+    _mqttclient = None
 
 
 def ensure_mqtt_catch_reset(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None, mqtt_connect_timeout_s: float|None = None) -> None:
@@ -289,7 +339,9 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
     if watchdog:
         watchdog.feed()
 
-    with lock:
+    if not _acquire_lock("publish_one"):
+        return
+    try:
         if watchdog:
             watchdog.feed()
 
@@ -313,6 +365,8 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
                 machine.reset()
         else:
             _mqttclient.publish(topic=topic, msg=msg, retain=retain, qos=qos)  #type: ignore
+    finally:
+        _release_lock()
 
     logger.debug(f"published {topic=}")
     _lastping = time.time()  # type: ignore[attr-defined]
@@ -326,12 +380,16 @@ def check_msg(watchdog: machine.WDT|None = None) -> None:
     if watchdog:
         watchdog.feed()
 
-    with lock:
+    if not _acquire_lock("check_msg"):
+        return
+    try:
         if watchdog:
             watchdog.feed()
 
         # assert _mqttclient is not None
         _mqttclient.check_msg()  # type: ignore
+    finally:
+        _release_lock()
 
     if watchdog:
         watchdog.feed()
@@ -341,7 +399,9 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
     global _lastping, lock, _mqttclient
     now: int = time.time()  # type: ignore[attr-defined]
     logger.debug("mqttwrap::ping()::trying to get lock...")
-    with lock:
+    if not _acquire_lock("ping"):
+        return
+    try:
         logger.debug("mqttwrap::ping()::got lock...")
         if watchdog:
             watchdog.feed()
@@ -372,6 +432,8 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
 
         if watchdog:
             watchdog.feed()
+    finally:
+        _release_lock()
 
 def ping_if_needed(threshhold: int = 10, reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> None:
     global _keepalive
@@ -479,7 +541,10 @@ def check_msgs(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = No
                 time.sleep(30)  # type: ignore[attr-defined]
                 machine.reset()
             else:
-                raise ex
+                _out = io.StringIO()
+                sys.print_exception(ex, _out)
+                logger.error(f"check_msg failed, dropping the mqtt connection: {_out.getvalue()}")
+                drop_client()
     else:
         check_msg(watchdog=watchdog)
         ping_if_needed(threshhold=10, reset_if_mqtt_fails=False, watchdog=watchdog)
