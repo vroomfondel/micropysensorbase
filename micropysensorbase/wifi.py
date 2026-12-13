@@ -182,7 +182,9 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
                 watchdog.feed()
             time.sleep(1)  # type: ignore[attr-defined]
 
-    return ret
+    # nicht ret: verbindet sich der ESP32 von selbst neu (auto-reconnect), endet die Schleife
+    # über "if wlan.isconnected(): break", ohne dass ret gesetzt wurde -> falsches "WIFI FAILED" + Reset
+    return wlan.ifconfig() if wlan.isconnected() else None
 
 def ensure_wifi_catch_reset(reset_if_wifi_fails: bool = True, watchdog: machine.WDT|None = None) -> tuple:
     try:
@@ -201,9 +203,11 @@ def ensure_wifi_catch_reset(reset_if_wifi_fails: bool = True, watchdog: machine.
 
         if reset_if_wifi_fails:
             logger.info("RESETTING... in 60s")
-            if watchdog:
-                logger.info("\tor earlier if watchdog kicks in...")
-            time.sleep(60)  # type: ignore[attr-defined]
+            # WDT füttern, sonst setzt der Watchdog (30 s) vorher zurück statt des geplanten Resets
+            for _ in range(60):
+                if watchdog:
+                    watchdog.feed()
+                time.sleep(1)  # type: ignore[attr-defined]
             machine.reset()
 
     return None, None, None, None, None

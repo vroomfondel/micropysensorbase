@@ -14,6 +14,7 @@
 #   boot.py, main.py, ...     -> /<name>  (root files, copied as source)
 #   esp32config*.local.json   -> /esp32config.local.json
 #
+# Files are uploaded as <name>.tmp and renamed into place only after all arrived.
 # Before the first transfer the device is quiesced (all timers stopped, watchdog fed
 # by a timer), so it cannot reset in the middle of an upload. It therefore stops
 # measuring until the reset at the end (skip with --no-reset).
@@ -96,16 +97,21 @@ fi
 
 # ---------------------------------------------------------------- mpy version of the device
 
-echo "== query mpy version of $IP"
-# the marker is split so that the echoed command itself does not match
-raw=$("$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" -t 15 -T 20 cmd \
-    'import sys; m=sys.implementation._mpy; print("MPY"+"VER=%d.%d" % (m & 0xff, (m >> 8) & 3), sys.version)' 2>&1 | tr -d '\r' || true)
-DEV_MPY=$(printf '%s' "$raw" | grep -o 'MPYVER=[0-9]*\.[0-9]*' | tail -1 | cut -d= -f2 || true)
-if [ -z "$DEV_MPY" ]; then
-    printf '%s\n' "$raw" | tail -3 | sed 's/^/    /' >&2
-    die "could not read the mpy version (WebREPL allows only ONE connection - is another session open?)"
+NEED_MPY=false
+for f in "${FILES[@]}"; do case "${f#./}" in "$PKG"/*.py|"$PKG"/*.mpy) NEED_MPY=true ;; esac; done
+DEV_MPY=""
+if $NEED_MPY; then
+    echo "== query mpy version of $IP"
+    # the marker is split so that the echoed command itself does not match
+    raw=$("$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" -t 15 -T 20 cmd \
+        'import sys; m=sys.implementation._mpy; print("MPY"+"VER=%d.%d" % (m & 0xff, (m >> 8) & 3), sys.version)' 2>&1 | tr -d '\r' || true)
+    DEV_MPY=$(printf '%s' "$raw" | grep -o 'MPYVER=[0-9]*\.[0-9]*' | tail -1 | cut -d= -f2 || true)
+    if [ -z "$DEV_MPY" ]; then
+        printf '%s\n' "$raw" | tail -3 | sed 's/^/    /' >&2
+        die "could not read the mpy version (WebREPL allows only ONE connection - is another session open?)"
+    fi
+    echo "  device loads mpy v$DEV_MPY ($(printf '%s' "$raw" | grep -o 'MicroPython v[^;]*' | tail -1 || true))"
 fi
-echo "  device loads mpy v$DEV_MPY ($(printf '%s' "$raw" | grep -o 'MicroPython v[^;]*' | tail -1 || true))"
 
 emits() { "$1" --version 2>/dev/null | grep -o 'mpy v[0-9]*\.[0-9]*' | cut -dv -f2; }
 
@@ -129,7 +135,7 @@ if $NEED_CROSS; then
     .venv/bin/pip install --target .mpy-cross-X.Y mpy-cross==<firmware version>"
     echo "  using $MPY_CROSS"
 fi
-BUILD=".build/mpy-v$DEV_MPY"
+BUILD=".build/mpy-v${DEV_MPY:-none}"
 
 # <file.mpy>: ok if the major version matches and the sub-version is not newer
 check_mpy() {
@@ -192,24 +198,41 @@ fi
 
 session() { "$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" "$@"; }
 
-# create the package dir and remove .py files that would shadow the new .mpy
-py_list=$(printf '"%s",' "${SHADOWED[@]+"${SHADOWED[@]}"}")
+# create the package dir
 PREP="import os
 for d in ('/lib', '$DEV_PKG'):
     try: os.mkdir(d)
-    except OSError: pass
-for p in ($py_list):
-    try: os.remove(p); print('removed', p)
     except OSError: pass
 "
 echo "== prepare $IP"
 # quiesce once: the timers stay stopped until the reset, later sessions need not repeat it
 session -B "$QUIESCE" cmd "$PREP" || die "prepare failed (WebREPL allows only ONE connection - is another session open?)"
 
+# Every file goes to <name>.tmp first. A reset or a dropped connection in the middle of a
+# transfer then leaves a broken .tmp, never a broken module (a half wifi.mpy = no WiFi =
+# only USB helps). Only when all files are there are they renamed, in one short command.
 for i in "${!LOCAL[@]}"; do
-    echo "== ${LOCAL[$i]} -> ${REMOTE[$i]}"
-    session put "${LOCAL[$i]}" "${REMOTE[$i]}" || die "put ${LOCAL[$i]} failed"
+    echo "== ${LOCAL[$i]} -> ${REMOTE[$i]}.tmp"
+    session put "${LOCAL[$i]}" "${REMOTE[$i]}.tmp" || die "put ${LOCAL[$i]} failed - the device still has the old files (plus .tmp leftovers)"
 done
+
+# rename all .tmp into place (FAT refuses to rename onto an existing file: remove first),
+# then remove .py files that would shadow the new .mpy
+dst_list=$(printf '"%s",' "${REMOTE[@]}")
+py_list=$(printf '"%s",' "${SHADOWED[@]+"${SHADOWED[@]}"}")
+COMMIT="import os
+for p in ($dst_list):
+    try: os.rename(p+'.tmp', p)
+    except OSError: os.remove(p); os.rename(p+'.tmp', p)
+for p in ($py_list):
+    try: os.remove(p); print('removed', p)
+    except OSError: pass
+print('COMMIT'+'ED', len(($dst_list)))
+"
+echo "== rename .tmp into place"
+out=$(session cmd "$COMMIT" 2>&1) || { printf '%s\n' "$out"; die "rename failed - check the device for .tmp files"; }
+printf '%s\n' "$out" | grep -q "COMMITTED" || { printf '%s\n' "$out"; die "rename not confirmed - check the device for .tmp files"; }
+echo "  ok"
 
 if $RESET; then
     echo "== reset"
