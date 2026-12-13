@@ -227,7 +227,7 @@ for p in ($dst_list):
 for p in ($py_list):
     try: os.remove(p); print('removed', p)
     except OSError: pass
-print('COMMIT'+'ED', len(($dst_list)))
+print('COMMIT'+'TED', len(($dst_list)))
 "
 echo "== rename .tmp into place"
 out=$(session cmd "$COMMIT" 2>&1) || { printf '%s\n' "$out"; die "rename failed - check the device for .tmp files"; }

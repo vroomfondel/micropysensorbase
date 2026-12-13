@@ -10,7 +10,8 @@ from . import logging, time
 logger = logging.get_logger(__name__)
 logger.setLevel(logging.INFO)
 
-if __name__ in config.get_config_data_dict(config.data, "loglevel"):
+# key is the short module name: __name__ is "micropysensorbase.mqttwrap" since the package migration
+if "mqttwrap" in config.get_config_data_dict(config.data, "loglevel"):
     melv: int|None = logging.get_log_level_by_name(
         config.get_config_data_str(config.get_config_data_dict(config.data, "loglevel"), "mqttwrap"))
     if melv is not None:
@@ -95,6 +96,11 @@ _lastping: int = time.time()  # type: ignore[attr-defined]
 _mqttclient: MQTTClientSimple | None = None
 _keepalive: int = 60
 _controlfeed: str | None = None
+# mosquitto.qos_max caps the qos of every publish_one (0: never wait for a PUBACK - on a weak
+# link the blocking wait in umqtt.simple can hang until the watchdog resets the node)
+_qos_max: int = 2
+if "qos_max" in config.get_config_data_dict(config.data, "mosquitto"):
+    _qos_max = config.get_config_data_int(config.get_config_data_dict(config.data, "mosquitto"), "qos_max")
 _received_commands: list[tuple[int, str, str | None]] = []
 
 
@@ -278,6 +284,7 @@ def value_to_mqtt_string(
 def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> None:
     global _lastping, _mqttclient, lock
 
+    qos = min(qos, _qos_max)
     logger.debug(f"publish_one {topic=} {len(msg)=} {qos=}")
     if watchdog:
         watchdog.feed()
