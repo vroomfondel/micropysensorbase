@@ -65,13 +65,20 @@ def read_frame(repl: "webrepl.Webrepl") -> bytes:
         raise Closed(str(ex)) from ex
 
 
-def read_until(repl: "webrepl.Webrepl", marker: bytes, echo: bool, expect_reset: bool = False) -> bytes:
+def read_until(
+    repl: "webrepl.Webrepl", marker: bytes, echo: bool, expect_reset: bool = False, total_s: float = 0.0
+) -> bytes:
+    """total_s > 0: overall deadline. The socket timeout alone never fires while
+    the device keeps logging, so without it a lost prompt means waiting forever."""
     buf = b""
     resetting = False
+    deadline = time.monotonic() + total_s if total_s > 0 else None
     if expect_reset:
         repl.s.settimeout(RESET_GRACE_S)
         resetting = True
     while not buf.endswith(marker):
+        if deadline is not None and not resetting and time.monotonic() > deadline:
+            raise socket.timeout("no prompt within %.0fs" % total_s)
         try:
             chunk = read_frame(repl)
         except (socket.timeout, Closed):
@@ -109,6 +116,7 @@ def run_cmd(repl: "webrepl.Webrepl", cmd: str, timeout_s: float, echo: bool = Tr
     repl.ws.writetext(b"\x05")
     read_until(repl, b"=== ", echo=False)
     data = cmd.encode("utf-8") + b"\r"
+    deadline = time.monotonic() + timeout_s
     try:
         # Flow control: paste mode echoes every byte once the REPL has taken it
         # out of the device's ~256-byte stdin ring buffer. Only send the next
@@ -117,20 +125,31 @@ def run_cmd(repl: "webrepl.Webrepl", cmd: str, timeout_s: float, echo: bool = Tr
         # hydrostatic0: 60 bytes silently lost around offset 256).
         # Interleaved log output only makes us send a little earlier; the
         # in-flight amount stays far below the buffer size either way.
-        sent = 0
-        echoed = 0
+        #
+        # Only real echo counts: log lines of a running install arrive as frames
+        # of their own and are skipped. Counting them too (as before) made the
+        # sender run ahead after a log burst and overflow the buffer again - the
+        # quiesce then arrived cut off and the session hung (hydrostatic3).
+        # Paste mode echoes '\r' as '\r\n=== ', everything else verbatim.
+        expected = data.replace(b"\r", b"\r\n=== ")
+        exp_pos = 0
         for i in range(0, len(data), CHUNK):
             chunk = data[i : i + CHUNK]
             repl.ws.writetext(chunk)
-            sent += len(chunk)
-            while echoed < sent:
+            exp_end = len(data[: i + len(chunk)].replace(b"\r", b"\r\n=== "))
+            while exp_pos < exp_end:
+                if time.monotonic() > deadline:
+                    raise socket.timeout("echo incomplete after %.0fs - input lost?" % timeout_s)
                 frame = read_frame(repl)
-                echoed += len(frame)
                 if echo:
                     sys.stdout.write(frame.decode("utf-8", "replace"))
                     sys.stdout.flush()
+                if frame and expected.startswith(frame, exp_pos):
+                    exp_pos += len(frame)
         repl.ws.writetext(b"\x04")
-        return read_until(repl, PROMPT, echo, expect_reset=any(c in cmd for c in RESET_CMDS))
+        return read_until(
+            repl, PROMPT, echo, expect_reset=any(c in cmd for c in RESET_CMDS), total_s=timeout_s
+        )
     except socket.timeout:
         # do not leave the REPL stuck in paste mode for the next session
         try:
