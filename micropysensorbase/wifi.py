@@ -239,7 +239,17 @@ def update_udplog() -> None:
         logger.error(f"udplog setup failed: {ex}")
 
 
+# ident of the thread that owns the wifi reconnect (the mqtt worker, see mqttwrap.start_thread);
+# -1: whoever calls. Calls from other threads then only report the state, so two threads never
+# drive wlan.connect() at the same time and the timer callbacks never block in the slot loop.
+owner_ident: int = -1
+
+
 def ensure_wifi_catch_reset(reset_if_wifi_fails: bool = True, watchdog: machine.WDT|None = None) -> tuple:
+    if owner_ident != -1:
+        import _thread
+        if _thread.get_ident() != owner_ident:
+            return wlan.ifconfig() if wlan.isconnected() else (None, None, None, None, None)
     try:
         ret: tuple|None = ensure_wifi(watchdog=watchdog)
     except Exception as ex:

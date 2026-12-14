@@ -209,13 +209,31 @@ def _worker_fail(where: str, ex: BaseException) -> None:
         drop_client()
 
 
+class _Beat:
+    """passed as 'watchdog' into the wifi slot loop: every retry there marks the worker as alive"""
+    def feed(self) -> None:
+        global _worker_beat_ms
+        _worker_beat_ms = time.ticks_ms()  # type: ignore[attr-defined]
+
+
+_beat = _Beat()
+
+
 def _worker_step() -> None:
     global _drop_requested, _worker_inflight
     if _drop_requested:
         _drop_requested = False
         drop_client()
-    if config.DISABLE_INET or not wifi.wlan.isconnected():
+    if config.DISABLE_INET:
         return
+    if not wifi.wlan.isconnected():
+        # the same slot logic as at boot (wifi1 > wifi2 > ...), in safe mode too - before, safe mode
+        # never reconnected and normal mode did it in a timer callback, blocking the scheduler.
+        # Normal mode: reset after wifi_connect_timeout_s without wifi, safe mode: never.
+        drop_client()
+        wifi.ensure_wifi_catch_reset(reset_if_wifi_fails=_worker_reset_on_fail, watchdog=_beat)  # type: ignore[arg-type]
+        if not wifi.wlan.isconnected():
+            return
     if _mqttclient is None:
         try:
             ensure_mqtt_catch_reset(reset_if_mqtt_fails=_worker_reset_on_fail)
@@ -259,6 +277,7 @@ def _worker_step() -> None:
 def _worker_main() -> None:
     global _worker_ident, _worker_beat_ms
     _worker_ident = _thread.get_ident()  # first: before this, our own calls would be routed
+    wifi.owner_ident = _worker_ident
     logger.info("mqtt worker thread running")
     while True:
         _worker_beat_ms = time.ticks_ms()  # type: ignore[attr-defined]
