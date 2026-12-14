@@ -40,6 +40,8 @@
         "MOSQUITTO_PASSWORD": "<SOMEPASSWORD>",
         "MOSQUITTO_HOST": "<SOMEHOST>>",
         "MOSQUITTO_PORT": 1883,
+        "socket_timeout_s": 5,
+        "qos_max": 0,
 
         "lwtfeed": "esp32/{clientid}/LWT",
         "statusfeed": "esp32/{clientid}/status",
