@@ -14,6 +14,7 @@ from . import mqttwrap
 from . import wifi
 from . import config
 from . import resetlog
+from . import bootcontrol
 
 import _thread
 
@@ -168,6 +169,11 @@ def check_msgs(_: object=None) -> None:
                     logger.info("switchap command received...")
                 elif cmd == "rescanwifi":
                     logger.info("rescanwifi command received...")
+                elif cmd in ("safe", "nomeasure", "normal", "update"):
+                    # non-retained only (sub_cb drops retained commands): publish the retained
+                    # bootcontrol message and reboot; the boot path applies it
+                    logger.info(f"{cmd} command received...")
+                    bootcontrol.command(cmd)
                 else:
                     logger.warning(f"unknown command: {cmd} arg={ts_cmd_arg[2]}")
 
@@ -227,7 +233,7 @@ if "measuretimer_period_ms" in config.data:
 logger.debug(f"main.py::{mainc}::Before setup definition")
 mainc += 1
 
-def setup() -> None:
+def setup(with_measurements: bool = True) -> None:
     global msgtimer, measuretimer, MEASURETIMER_PERIOD_MS, CHCKMSGS_PERIOD_MS
     global DISABLE_INET, WATCHDOG, lock
 
@@ -248,56 +254,59 @@ def setup() -> None:
         period=CHCKMSGS_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=check_msgs_callback
     )
 
-    # better put that classes
-    from . import measurements
-    measurements.WATCHDOG = WATCHDOG
-    if config.ENABLE_LOCK:
-        measurements.lock = _thread.allocate_lock()
+    if with_measurements:
+        # better put that classes
+        from . import measurements
+        measurements.WATCHDOG = WATCHDOG
+        if config.ENABLE_LOCK:
+            measurements.lock = _thread.allocate_lock()
 
-    measurements.DISABLE_INET = DISABLE_INET
+        measurements.DISABLE_INET = DISABLE_INET
 
-    import micropython
+        import micropython
 
-    micropython.mem_info()
-    # A failing sensor-setup must not pass for a healthy device: msgtimer and mqtt are
-    # already running at this point, so an uncaught exception here leaves the node
-    # reporting ONLINE with a growing runtime while it silently never measures anything.
-    # Swallow it, but make the failure loud on the logging-feed.
-    try:
-        measurements.setup_pins()
-    except Exception as ex:
-        _out = io.StringIO()
-        sys.print_exception(ex)
-        sys.print_exception(ex, _out)
+        micropython.mem_info()
+        # A failing sensor-setup must not pass for a healthy device: msgtimer and mqtt are
+        # already running at this point, so an uncaught exception here leaves the node
+        # reporting ONLINE with a growing runtime while it silently never measures anything.
+        # Swallow it, but make the failure loud on the logging-feed.
+        try:
+            measurements.setup_pins()
+        except Exception as ex:
+            _out = io.StringIO()
+            sys.print_exception(ex)
+            sys.print_exception(ex, _out)
 
-        logger.error(_out.getvalue())
+            logger.error(_out.getvalue())
 
-        if not DISABLE_INET:
-            try:
-                mqttwrap.publish_one(
-                    topic=mqttwrap.get_feed("loggingfeed"),
-                    msg=f"SETUP_PINS FAILED at {time.getisotimenow()}: {ex}",
-                    retain=True,
-                    qos=1,
-                    reset_if_mqtt_fails=False,
-                )
-            except Exception as pex:
-                logger.error(f"could not publish setup_pins-failure: {pex}")
-    micropython.mem_info()
-
-
-    if WATCHDOG:
-        WATCHDOG.feed()
-
-    # measurement will be executed each MEASURETIMER_PERIOD_MS; MEASURE_TELE_PERIOD will be checked if "overdue";
-    # also if threshold since last sent measurement is exceeeded
-    # better put internals (ina etc. into method/class)
-    if measurements.ina is not None or measurements.dht11 is not None or measurements.dht22 is not None:
-        measuretimer.init(
-            period=MEASURETIMER_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=measurements.measure_callback
-        )
+            if not DISABLE_INET:
+                try:
+                    mqttwrap.publish_one(
+                        topic=mqttwrap.get_feed("loggingfeed"),
+                        msg=f"SETUP_PINS FAILED at {time.getisotimenow()}: {ex}",
+                        retain=True,
+                        qos=1,
+                        reset_if_mqtt_fails=False,
+                    )
+                except Exception as pex:
+                    logger.error(f"could not publish setup_pins-failure: {pex}")
+        micropython.mem_info()
 
 
+        if WATCHDOG:
+            WATCHDOG.feed()
+
+        # measurement will be executed each MEASURETIMER_PERIOD_MS; MEASURE_TELE_PERIOD will be checked if "overdue";
+        # also if threshold since last sent measurement is exceeeded
+        # better put internals (ina etc. into method/class)
+        if measurements.ina is not None or measurements.dht11 is not None or measurements.dht22 is not None:
+            measuretimer.init(
+                period=MEASURETIMER_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=measurements.measure_callback
+            )
+
+    start_force_restart_timers()
+
+def start_force_restart_timers() -> None:
     if config.get_config_data_int(config.data, "forcerestart_after_running_seconds") > 0:
         reboottimer.init(
             period=config.get_config_data_int(config.data, "forcerestart_after_running_seconds") * 1_000,
@@ -363,6 +372,105 @@ def setup_wifi_and_mqtt(mqtt_connect_timeout_s: int| None=30) -> None:
     logger.debug(f"main.py::{mainc}::After INET_CHECK")
     mainc += 1
 
+SAFE_PERIOD_MS: int = 10_000
+SAFE_STATUS_PERIOD_S: int = 60
+_safe_started_ms: int = 0
+_safe_failsafe_s: int = 0  # >0: leave safe mode after that many seconds (crash-loop failsafe)
+_safe_last_status_ms: int = 0
+_safe_busy: bool = False
+
+
+def safe_job(_: object = None) -> None:
+    """light periodic job of safe mode: control messages + status about once a minute. No watchdog,
+    no resets on failures (only the failsafe-over reset and the forced-restart timers)."""
+    global _safe_busy, _safe_last_status_ms
+    if _safe_busy:
+        return
+    _safe_busy = True
+    try:
+        now: int = time.ticks_ms()  # type: ignore[attr-defined]
+        try:
+            diag()
+        except Exception as dex:
+            logger.error(f"diag failed: {dex}")
+
+        if _safe_failsafe_s > 0 and time.ticks_diff(now, _safe_started_ms) > _safe_failsafe_s * 1000:  # type: ignore[attr-defined]
+            resetlog.reset("failsafe over, trying normal mode", benign=True)
+
+        if not DISABLE_INET and wifi.wlan.isconnected():
+            mqttwrap.ensure_mqtt_catch_reset(reset_if_mqtt_fails=False)
+            mqttwrap.check_msg()
+            if mqttwrap._mqttclient is not None:
+                mqttwrap.ping_if_needed(threshhold=10, reset_if_mqtt_fails=False)
+                if _safe_last_status_ms == 0 or time.ticks_diff(now, _safe_last_status_ms) >= SAFE_STATUS_PERIOD_S * 1000:  # type: ignore[attr-defined]
+                    _safe_last_status_ms = now or 1
+                    mqttwrap.send_status_to_mosquitto(include_wifi_scan=False)
+            while True:
+                ts_cmd_arg: tuple[int, str, str | None] | None = mqttwrap.pop_cmd_received()
+                if ts_cmd_arg is None:
+                    break
+                cmd: str = ts_cmd_arg[1]
+                if cmd == "reboot" or cmd == "reset":
+                    reboot_trigger()
+                elif cmd in ("safe", "nomeasure", "normal", "update"):
+                    bootcontrol.command(cmd)
+                else:
+                    logger.warning(f"safe mode: ignoring command {cmd}")
+    except Exception as ex:
+        _out = io.StringIO()
+        sys.print_exception(ex, _out)
+        logger.error(f"safe_job failed: {_out.getvalue()}")
+        try:
+            mqttwrap.drop_client()
+        except Exception:
+            pass
+    finally:
+        _safe_busy = False
+
+
+def safe_callback(_: object = None) -> None:
+    try:
+        micropython.schedule(safe_job, None)
+    except Exception:
+        pass  # schedule queue full: skip this tick
+
+
+def setup_safe(source: str) -> None:
+    """minimal mode: WiFi + WebREPL (from boot.py) + safe_job; NO watchdog, no measurements"""
+    global _safe_started_ms, _safe_failsafe_s
+    logger.warning(f"SAFE MODE ({source}): no watchdog, no measurements")
+    _safe_started_ms = time.ticks_ms()  # type: ignore[attr-defined]
+    if source == "crashloop":
+        _safe_failsafe_s = config.get_config_data_int(config.data, "failsafe_duration_s") \
+            if "failsafe_duration_s" in config.data else 1800
+    msgtimer.init(period=SAFE_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=safe_callback)
+    start_force_restart_timers()
+
+
+def apply_bootcontrol() -> tuple[str, str]:
+    """decide the boot mode (retained bootcontrol message / crash loop) and report it.
+    Returns (mode, source); "update" never returns (resets)."""
+    mode, source, once, detail = bootcontrol.decide()
+    try:
+        if once and source == "retained":
+            if not bootcontrol.clear_retained():
+                if mode == "update":
+                    # without the clear: update -> reboot -> update forever
+                    detail = "update skipped: could not clear the retained bootcontrol message"
+                    logger.error(detail)
+                    mode = "normal"
+                    source = "default"
+                else:
+                    logger.warning("could not clear the retained bootcontrol message")
+        if mode == "update":
+            bootcontrol.publish_state("update", source, "updating")
+            bootcontrol.run_update()  # resets
+            mode = "normal"  # only if reset did not happen
+        bootcontrol.publish_state(mode, source, detail)
+    except Exception as ex:
+        logger.error(f"apply_bootcontrol: {ex}")
+    return mode, source
+
 
 def main() -> None:
     logger.debug("START::main.py::main()")
@@ -376,9 +484,17 @@ def main() -> None:
     if DISABLED_AUTO_SETUP:
         logger.debug("DISABLED AUTO SETUP")
     else:
+        mode, source = apply_bootcontrol()
+        if mode == "safe":
+            setup_safe(source)
+            return
         logger.debug("main.py::calling setup()")
-        setup()  # also calls setup_pins
+        setup(with_measurements=(mode != "nomeasure"))  # also calls setup_pins
         logger.debug("main.py::setup() done.")
+
+        if mode == "nomeasure":
+            logger.warning("NOMEASURE MODE: measurements not imported")
+            return
 
         logger.debug("main.py::calling import .measurements.main")
 

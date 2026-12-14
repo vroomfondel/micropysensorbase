@@ -13,6 +13,7 @@
     ["micropysensorbase/resetlog.py", "micropysensorbase/resetlog.py"],
     ["micropysensorbase/meminfo.py", "micropysensorbase/meminfo.py"],
     ["micropysensorbase/mqttwrap.py", "micropysensorbase/mqttwrap.py"],
+    ["micropysensorbase/bootcontrol.py", "micropysensorbase/bootcontrol.py"],
 
     ["micropysensorbase/boot_ssd.py", "micropysensorbase/boot_ssd.py"],
     ["micropysensorbase/usmbus.py", "micropysensorbase/usmbus.py"],

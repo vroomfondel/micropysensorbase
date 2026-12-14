@@ -4,6 +4,9 @@ from . import wifi
 import machine
 import sys
 import io
+if sys.implementation.name != 'micropython':
+    # MicroPython has no typing module; annotations are not evaluated on the device
+    from typing import Callable
 
 from . import logging, time
 from . import resetlog
@@ -152,6 +155,9 @@ if "socket_timeout_s" in config.get_config_data_dict(config.data, "mosquitto"):
 if "qos_max" in config.get_config_data_dict(config.data, "mosquitto"):
     _qos_max = config.get_config_data_int(config.get_config_data_dict(config.data, "mosquitto"), "qos_max")
 _received_commands: list[tuple[int, str, str | None]] = []
+# generic topic subscriptions: topic -> handler(topic, msg, retained). Handlers run INSIDE
+# check_msg() with the mqtt lock held: they must only store the message, never publish.
+_handlers: dict[str, Callable[[str, str, bool], None]] = {}
 
 
 def get_client_id() -> str:
@@ -196,7 +202,12 @@ def sub_cb(_topic: bytes, _msg: bytes, retained: bool|None = None) -> None:
     topic = _topic.decode("utf-8")
     logger.info(f"{topic=} {msg=} {retained=}")
 
-    if topic == _controlfeed:
+    if topic in _handlers:
+        try:
+            _handlers[topic](topic, msg, bool(retained))
+        except Exception as hex_:
+            logger.error(f"handler for {topic=} failed: {hex_}")
+    elif topic == _controlfeed:
         cmd_arg = msg.split(None, 1)
         cmd: str = cmd_arg[0]
         arg: str | None = None
@@ -216,6 +227,21 @@ def get_ip(host: str, port: int = 80) -> str:
     # felefe: str = fele[0]
     # return felefe
     return addr_info[0][-1][0]  # type: ignore
+
+
+def subscribe_topic(topic: str, handler: Callable[[str, str, bool], None]) -> None:
+    """register a handler; (re)subscribed on every new client (see ensure_mqtt_connect).
+    Subscribes right away if connected - an error there only drops the client, the
+    next ensure_mqtt_connect() subscribes again."""
+    _handlers[topic] = handler
+    if _mqttclient is not None and _acquire_lock("subscribe_topic"):
+        try:
+            _mqttclient.subscribe(topic=topic)  # type: ignore
+        except Exception as ex:
+            logger.error(f"subscribe {topic=} failed: {ex}")
+            drop_client()
+        finally:
+            _release_lock()
 
 
 def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None=None) -> None:
@@ -294,6 +320,8 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
             _mqttclient.subscribe(
                 topic=_controlfeed
             )
+            for _t in _handlers:
+                _mqttclient.subscribe(topic=_t)
     finally:
         _release_lock()
 
