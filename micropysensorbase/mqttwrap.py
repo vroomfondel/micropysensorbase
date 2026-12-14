@@ -99,9 +99,13 @@ _mqtt_budget = resetlog.FailureBudget(
 
 
 def _mqtt_failed(where: str, ex: BaseException) -> None:
-    _out = io.StringIO()
-    sys.print_exception(ex, _out)
-    logger.error(f"{where} failed, dropping the mqtt connection: {_out.getvalue()}")
+    if _mqtt_budget.first_fail_ms is None:
+        # full traceback only for the first failure of an episode; the repeats (every few seconds
+        # while mqtt is down) get the one-line warning from _mqtt_budget.fail() below
+        _out = io.StringIO()
+        sys.print_exception(ex, _out)
+        logger.error(f"{where} failed, dropping the mqtt connection: {_out.getvalue()}")
+        del _out
     drop_client()
     _mqtt_budget.fail(f"{where}: {type(ex).__name__} {ex}")
 
@@ -146,14 +150,15 @@ _drop_requested: bool = False
 _pending_subs: list[str] = []
 _outq: list[tuple[str, str, int, bool]] = []
 _outq_lock = _thread.allocate_lock()
-OUTQ_MAX: int = 30  # oldest dropped beyond that (measurements while offline)
+# oldest dropped beyond that (measurements while offline); every entry keeps topic + payload alive
+OUTQ_MAX: int = config.get_config_data_int(config.data, "mqtt_outq_max") if "mqtt_outq_max" in config.data else 8
 WORKER_PERIOD_MS: int = 200
 WORKER_STUCK_S: int = 120  # check_msgs resets the node if the worker did not loop for that long
 
 
 def _routed() -> bool:
     """True: called outside the worker while the worker owns the socket"""
-    return _thread_mode and _thread.get_ident() != _worker_ident
+    return _thread_mode and not wifi.is_owner()  # see wifi.as_callback
 
 
 def _enqueue(topic: str, msg: str, qos: int, retain: bool) -> bool:
@@ -333,7 +338,7 @@ _controlfeed: str | None = None
 # link the blocking wait in umqtt.simple can hang until the watchdog resets the node)
 _qos_max: int = 2
 # timeout for every read/write on the mqtt socket (mosquitto.socket_timeout_s)
-_sock_timeout_s: float = 20.0
+_sock_timeout_s: float = 5.0  # was 20: on a weak link several 20 s reads add up to minutes
 if "socket_timeout_s" in config.get_config_data_dict(config.data, "mosquitto"):
     _sock_timeout_s = float(config.get_config_data_int(config.get_config_data_dict(config.data, "mosquitto"), "socket_timeout_s"))
 if "qos_max" in config.get_config_data_dict(config.data, "mosquitto"):
@@ -344,8 +349,12 @@ _received_commands: list[tuple[int, str, str | None]] = []
 _handlers: dict[str, Callable[[str, str, bool], None]] = {}
 
 
+_client_id: str = "esp32_" + wifi.mac_no_colon
+_feed_cache: dict[str, str] = {}  # feedname -> formatted topic (config is static after boot)
+
+
 def get_client_id() -> str:
-    return f"esp32_{wifi.mac_no_colon}"
+    return _client_id
     # import machine
     # return hexlify(machine.unique_id())
 
@@ -355,9 +364,12 @@ def format_with_clientid(topic: str) -> str:
 
 
 def get_feed(feedname: str) -> str:
+    if feedname in _feed_cache:
+        return _feed_cache[feedname]
     mos: dict[str, str|float|int] = config.data["mosquitto"]  # type: ignore
     fn: str = mos[feedname]  # type: ignore
-    return format_with_clientid(fn)
+    _feed_cache[feedname] = format_with_clientid(fn)
+    return _feed_cache[feedname]
 
 
 mosquitto_to_send_base_data: dict = {

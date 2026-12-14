@@ -23,7 +23,6 @@ def to_bytes(register_value: int) -> list[int]:
 
 def binary_as_string(register_value: int) -> str:
     r = bin(register_value)[2:]
-    logging.get_logger(__name__).debug(f"{type(r)=} {r=}")
     return f'{r:010s}'  # '{0:010d}'.format(r)  # r.format("0d16")  #.zfill(16)
 
 
@@ -417,10 +416,11 @@ class INA226:
 
     def __write_register(self, register: int, register_value: int) -> None:
         register_bytes = to_bytes(register_value)
-        self.logger.debug(
-            "write register 0x%02x: 0x%04x 0b%s"
-            % (register, register_value, binary_as_string(register_value))
-        )
+        if self.logger.is_enabled_for(logging.DEBUG):
+            self.logger.debug(
+                "write register 0x%02x: 0x%04x 0b%s"
+                % (register, register_value, binary_as_string(register_value))
+            )
         self._i2c.write_i2c_block_data(self._address, register, register_bytes)
         # self._i2c.write_word_data(self._address, register, register_value)
 
@@ -430,10 +430,11 @@ class INA226:
         if negative_value_supported:
             if register_value > 32767:
                 register_value -= 65536
-        self.logger.debug(
-            "read register 0x%02x: 0x%04x 0b%s"
-            % (register, register_value, binary_as_string(register_value))
-        )
+        if self.logger.is_enabled_for(logging.DEBUG):
+            self.logger.debug(
+                "read register 0x%02x: 0x%04x 0b%s"
+                % (register, register_value, binary_as_string(register_value))
+            )
         return register_value
 
 

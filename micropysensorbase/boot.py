@@ -106,6 +106,8 @@ if not config.DISABLE_INET:
 else:
     logger.info("INET DISABLED... NO NTPTIME ETC...")
 
+import gc
+gc.collect()
 from . import meminfo
 meminfo.main()
 

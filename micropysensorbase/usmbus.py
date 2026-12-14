@@ -55,7 +55,8 @@ class SMBus():  # machine.I2C):
         """ Read a single byte from register of device at addr
             Returns a single byte """
 
-        self.logger.debug(f"read_byte_data {addr=} {register=}")
+        if self.logger.is_enabled_for(logging.DEBUG):
+            self.logger.debug(f"read_byte_data {addr=} {register=}")
 
         return self.i2c.readfrom_mem(addr, register, 1)[0]
 
@@ -64,7 +65,8 @@ class SMBus():  # machine.I2C):
         """ Read a block of length from register of device at addr
             Returns a bytes object filled with whatever was read """
 
-        self.logger.debug(f"read_i2c_block_data {addr=} {register=} {length=}")
+        if self.logger.is_enabled_for(logging.DEBUG):
+            self.logger.debug(f"read_i2c_block_data {addr=} {register=} {length=}")
 
         return self.i2c.readfrom_mem(addr, register, length)
 
@@ -110,7 +112,8 @@ class SMBus():  # machine.I2C):
         # DEBUG:root:read_word_data args=(64, 2) kwargs={}
 
         bs: bytes = self.i2c.readfrom_mem(addr, register, 2)
-        self.logger.debug(f"read_word_data::{addr=} {register=} {bs=}")
+        if self.logger.is_enabled_for(logging.DEBUG):
+            self.logger.debug(f"read_word_data::{addr=} {register=} {bs=}")
 
         return int.from_bytes(bs, 'little')
 

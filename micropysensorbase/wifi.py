@@ -1,3 +1,4 @@
+import gc
 import sys
 import io
 import network
@@ -24,6 +25,12 @@ from . import resetlog
 
 # an unexpected exception in ensure_wifi() is retried; reset only if it persists
 _wifi_budget = resetlog.FailureBudget("wifi", 300)
+
+# einmal beim import lesen statt bei jedem ensure_wifi()-tick (config ist nach dem boot statisch)
+# 0 = ohne Frist (altes Verhalten); sonst gibt ensure_wifi None zurück und ensure_wifi_catch_reset setzt zurück
+_WIFI_CONNECT_TIMEOUT_S: int = config.get_config_data_int(config.data, "wifi_connect_timeout_s") if "wifi_connect_timeout_s" in config.data else 600
+# wifi_select_by_rssi (default false): try the configured SSIDs strongest first
+_WIFI_SELECT_BY_RSSI: bool = config.get_config_data_bool(config.data, "wifi_select_by_rssi") if "wifi_select_by_rssi" in config.data else False
 
 logger = logging.get_logger(__name__)
 logger.setLevel(logging.DEBUG)
@@ -105,7 +112,7 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
         watchdog.feed()
 
     # 0 = ohne Frist (altes Verhalten); sonst gibt ensure_wifi None zurück und ensure_wifi_catch_reset setzt zurück
-    timeout_s: int = config.get_config_data_int(config.data, "wifi_connect_timeout_s") if "wifi_connect_timeout_s" in config.data else 600
+    timeout_s: int = _WIFI_CONNECT_TIMEOUT_S
     started_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
 
     if not wlan.isconnected():
@@ -113,13 +120,14 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
 
     # wifi_select_by_rssi (default false): try the configured SSIDs strongest first instead of
     # strictly in the order wifi1 > wifi2 > wifi3. SSIDs not seen in the scan come last, in config order.
-    by_rssi: bool = config.get_config_data_bool(config.data, "wifi_select_by_rssi") if "wifi_select_by_rssi" in config.data else False
+    by_rssi: bool = _WIFI_SELECT_BY_RSSI
 
     while not wlan.isconnected():
         attempted: bool = False
 
         # one scan per round: best (rssi, bssid) per ssid; within an SSID the strongest BSSID is used
         best: dict = {}
+        gc.collect()  # scan-ergebnis ist eine groessere allokation
         try:
             for ssid_b, bssid_b, channel, RSSI, authmode, hidden in wlan.scan():
                 s_name: str = ssid_b.decode("utf-8", "replace")
@@ -244,12 +252,36 @@ def update_udplog() -> None:
 # drive wlan.connect() at the same time and the timer callbacks never block in the slot loop.
 owner_ident: int = -1
 
+# Scheduled callbacks (micropython.schedule) do NOT only run in the main thread: with the GIL,
+# MicroPython runs pending callbacks in whichever thread waits next - also inside the worker's
+# sleep_ms / socket poll. Routing by thread ident alone then took a timer callback running in the
+# worker thread for the worker itself, and it did blocking socket calls nested into the worker
+# (hydrostatic3: "mqtt worker thread stuck"). So every timer callback runs through as_callback(),
+# which marks its thread as "inside a callback"; code there is always routed.
+_cb_depth: dict[int, int] = {}
+
+
+def as_callback(fn_arg: tuple) -> None:
+    """micropython.schedule(wifi.as_callback, (fn, arg)) instead of micropython.schedule(fn, arg)"""
+    import _thread
+    ident: int = _thread.get_ident()
+    _cb_depth[ident] = _cb_depth.get(ident, 0) + 1
+    try:
+        fn_arg[0](fn_arg[1])
+    finally:
+        _cb_depth[ident] -= 1
+
+
+def is_owner() -> bool:
+    """True: the calling code is the owner thread's own code (not a callback nested into it)"""
+    import _thread
+    ident: int = _thread.get_ident()
+    return ident == owner_ident and _cb_depth.get(ident, 0) == 0
+
 
 def ensure_wifi_catch_reset(reset_if_wifi_fails: bool = True, watchdog: machine.WDT|None = None) -> tuple:
-    if owner_ident != -1:
-        import _thread
-        if _thread.get_ident() != owner_ident:
-            return wlan.ifconfig() if wlan.isconnected() else (None, None, None, None, None)
+    if owner_ident != -1 and not is_owner():
+        return wlan.ifconfig() if wlan.isconnected() else (None, None, None, None, None)
     try:
         ret: tuple|None = ensure_wifi(watchdog=watchdog)
     except Exception as ex:

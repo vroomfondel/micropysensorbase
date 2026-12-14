@@ -113,7 +113,7 @@ lock: _thread.LockType | config.DummyLock = config.DummyLock(name="main", loglev
 WATCHDOG: WDT|None = None
 
 def reboot_callback(_: object=None) -> None:
-    micropython.schedule(reboot_trigger, None)
+    micropython.schedule(wifi.as_callback, (reboot_trigger, None))
 
 
 def reboot_hard_callback(_: object=None) -> None:
@@ -267,7 +267,7 @@ def check_msgs_callback(_: object=None) -> None:
     if WATCHDOG:
         WATCHDOG.feed()
 
-    micropython.schedule(check_msgs, None)
+    micropython.schedule(wifi.as_callback, (check_msgs, None))
 
 ############################# end of boilerplate #############################
 
@@ -315,6 +315,7 @@ def setup(with_measurements: bool = True) -> None:
 
     if with_measurements:
         # better put that classes
+        gc.collect()  # grosses modul: vorher aufraeumen
         from . import measurements
         measurements.WATCHDOG = WATCHDOG
         if config.ENABLE_LOCK:
@@ -489,7 +490,7 @@ def safe_job(_: object = None) -> None:
 
 def safe_callback(_: object = None) -> None:
     try:
-        micropython.schedule(safe_job, None)
+        micropython.schedule(wifi.as_callback, (safe_job, None))
     except Exception:
         pass  # schedule queue full: skip this tick
 

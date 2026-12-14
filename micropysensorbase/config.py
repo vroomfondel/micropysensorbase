@@ -203,7 +203,15 @@ if mac_no_colon in data:
 else:
     logger.info(f"{mac_no_colon=} not found in config-data")
 
-logger.debug("**************\n" + _pprint_format(data) + "\n**************")
+# per-MAC-sektionen (eigene ist oben schon in die root gemerged, fremde werden auf diesem geraet nie gebraucht)
+# wegwerfen: die bleiben sonst fuer die ganze laufzeit im heap
+ndata = None  # type: ignore
+for _k in [_k for _k, _v in data.items() if isinstance(_v, dict) and len(_k) in (12, 14) and all(_c in "0123456789abcdefABCDEF" for _c in _k)]:
+    del data[_k]
+gc.collect()
+
+if logger.is_enabled_for(logging.DEBUG):  # json.dumps der ganzen config nur bauen, wenn es auch geloggt wird
+    logger.debug("**************\n" + _pprint_format(data) + "\n**************")
 
 
 if "disable_inet" in data and data["disable_inet"]:
@@ -220,36 +228,36 @@ logger.info(f"config.{ENABLE_LOCK=}")
 dlogger = logging.get_logger("config_get_config")
 dlogger.setLevel(logging.INFO)
 def get_config_data_str(_data: dict[str, str|float|int|bool]|dict[str, str|float|int|bool|dict[str, str|float|int|bool]], name: str) -> str:
-    dlogger.debug(f"config.py::get_config_data_str({name=}) from {_data}")
-    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_str({name=}) from {_data}"
+    dlogger.debug(f"config.py::get_config_data_str({name=})")  # never format _data here: ~7 KB string on every call, MemoryError on device
+    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_str({name=})"
     ret: object = _data[name]
     assert isinstance(ret, str)
     return ret
 
 def get_config_data_dict(_data: dict[str, str|float|int|bool|dict[str, str|float|int|bool]], name: str) -> dict[str, str|float|int|bool]:
-    dlogger.debug(f"config.py::get_config_data_dict({name=}) from {_data}")
-    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_dict({name=}) from {_data}"
+    dlogger.debug(f"config.py::get_config_data_dict({name=})")  # never format _data here: ~7 KB string on every call, MemoryError on device
+    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_dict({name=})"
     ret: object = _data[name]
     assert isinstance(ret, dict)
     return ret
 
 def get_config_data_float(_data: dict[str, str|float|int|bool]|dict[str, str|float|int|bool|dict[str, str|float|int|bool]], name: str) -> float:
-    dlogger.debug(f"config.py::get_config_data_float({name=}) from {_data}")
-    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_float({name=}) from {_data}"
+    dlogger.debug(f"config.py::get_config_data_float({name=})")  # never format _data here: ~7 KB string on every call, MemoryError on device
+    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_float({name=})"
     ret: object = _data[name]
     assert isinstance(ret, float)
     return ret
 
 def get_config_data_int(_data: dict[str, str|float|int|bool]|dict[str, str|float|int|bool|dict[str, str|float|int|bool]], name: str) -> int:
-    dlogger.debug(f"config.py::get_config_data_int({name=}) from {_data}")
-    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_int({name=}) from {_data}"
+    dlogger.debug(f"config.py::get_config_data_int({name=})")  # never format _data here: ~7 KB string on every call, MemoryError on device
+    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_int({name=})"
     ret: object = _data[name]
     assert isinstance(ret, int)
     return ret
 
 def get_config_data_bool(_data: dict[str, str|float|int|bool]|dict[str, str|float|int|bool|dict[str, str|float|int|bool]], name: str) -> bool:
-    dlogger.debug(f"config.py::get_config_data_bool({name=}) from {_data}")
-    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_bool({name=}) from {_data}"
+    dlogger.debug(f"config.py::get_config_data_bool({name=})")  # never format _data here: ~7 KB string on every call, MemoryError on device
+    assert _data is not None and name in _data, f"FAIL::config.py::get_config_data_bool({name=})"
     ret: object = _data[name]
     assert isinstance(ret, bool)
     return ret

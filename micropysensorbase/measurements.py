@@ -465,7 +465,7 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
         msgd = mqttwrap.value_to_mqtt_string(value=data.current, created_at=timestring)
         topicd = mqttwrap.get_feed("mafeed")
 
-        logger.info(f"send_data_to_mosquitto({topicd}): {msgd}")
+        logger.info(f"send_data_to_mosquitto({topicd})")
 
         mqttwrap.publish_one(
             topic=topicd,
@@ -479,7 +479,7 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
         msgd = mqttwrap.value_to_mqtt_string(value=data.busvoltage, created_at=timestring)
         topicd = mqttwrap.get_feed("busvoltagefeed")
 
-        logger.info(f"send_data_to_mosquitto({topicd}): {msgd}")
+        logger.info(f"send_data_to_mosquitto({topicd})")
         mqttwrap.publish_one(
             topic=topicd,
             msg=msgd,
@@ -492,7 +492,7 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
         msgd = mqttwrap.value_to_mqtt_string(value=data.to_dict(), created_at=timestring)
         topicd = mqttwrap.get_feed("loggingfeed")
 
-        logger.info(f"send_data_to_mosquitto({topicd}): {msgd}")
+        logger.info(f"send_data_to_mosquitto({topicd})")
         mqttwrap.publish_one(
             topic=topicd,
             msg=msgd,
@@ -505,7 +505,7 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
         msgd = mqttwrap.value_to_mqtt_string(value=data.temperature, created_at=timestring)
         topicd = mqttwrap.get_feed(f"{data.measure_device_name}_temperaturefeed")
 
-        logger.info(f"send_data_to_mosquitto({topicd}): {msgd}")
+        logger.info(f"send_data_to_mosquitto({topicd})")
         mqttwrap.publish_one(
             topic=topicd,
             msg=msgd,
@@ -518,7 +518,7 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
         msgd = mqttwrap.value_to_mqtt_string(value=data.humidity, created_at=timestring)
         topicd = mqttwrap.get_feed(f"{data.measure_device_name}_humidityfeed")
 
-        logger.info(f"send_data_to_mosquitto({topicd}): {msgd}")
+        logger.info(f"send_data_to_mosquitto({topicd})")
         mqttwrap.publish_one(
             topic=topicd,
             msg=msgd,
@@ -531,7 +531,7 @@ def send_data_to_mosquitto(data: INAREADDATA | DHTREADDATA) -> None:
         msgd = mqttwrap.value_to_mqtt_string(value=data.to_dict(), created_at=timestring)
         topicd = mqttwrap.get_feed("loggingfeed")
 
-        logger.info(f"send_data_to_mosquitto({topicd}): {msgd}")
+        logger.info(f"send_data_to_mosquitto({topicd})")
         mqttwrap.publish_one(
             topic=topicd,
             msg=msgd,
@@ -836,7 +836,7 @@ def measure_callback(trigger: Timer) -> None:
         WATCHDOG.feed()
 
     if ina is not None or dht11 is not None or dht22 is not None:
-        micropython.schedule(measure_masked_arg, arg)
+        micropython.schedule(wifi.as_callback, (measure_masked_arg, arg))
 
         if WATCHDOG:
             WATCHDOG.feed()
