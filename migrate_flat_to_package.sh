@@ -8,7 +8,7 @@
 #   ./migrate_flat_to_package.sh --ip <device-ip>
 #   ./migrate_flat_to_package.sh --port /dev/ttyUSB0
 #   ./migrate_flat_to_package.sh --ip <device-ip> --check-only
-#   ./migrate_flat_to_package.sh --ip <device-ip> --config esp32config.hydrostatic6.local.json
+#   ./migrate_flat_to_package.sh --ip <device-ip> --config esp32config.mynode.local.json
 #   ./migrate_flat_to_package.sh --ip <device-ip> --maintenance
 #
 # Serial is the safer transport: the raw repl transfers the input as a block, so
@@ -24,7 +24,7 @@ CONFIG="esp32config.local.json"
 SCRIPT="migrate_flat_to_package.py"
 # Uploaded precompiled: importing the 20 KB source makes the device compile it,
 # and that needs more contiguous heap than a running old install leaves on an
-# esp32 without PSRAM (hydrostatic2 hung there without a single line of output).
+# esp32 without PSRAM (mynode hung there without a single line of output).
 # Bytecode-only .mpy (no native code) loads across all mpy v6.x firmwares -
 # verified on 1.22 with the mipserver's 1.27 output.
 SCRIPT_MPY="${SCRIPT%.py}.mpy"
@@ -46,7 +46,7 @@ WEBREPL_SESSION="scripts/webrepl_session.py"
 # on a dead socket forever.
 #
 # No next(gen, default): MicroPython's next() takes no default and raises
-# TypeError (hit on hydrostatic0, 1.22, where no WATCHDOG existed).
+# TypeError (hit on mynode, 1.22, where no WATCHDOG existed).
 #
 # WATCHDOG is looked up in the repl globals first - a flat install runs main.py
 # as __main__, which micropython does not register in sys.modules (verified on

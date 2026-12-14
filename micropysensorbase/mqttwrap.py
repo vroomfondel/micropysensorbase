@@ -83,7 +83,7 @@ if config.ENABLE_LOCK:
 
 # Everything runs in ONE thread (timer callbacks via micropython.schedule). If the lock is
 # already held here, it is held by ourselves - a call nested into a blocking socket read, or
-# a lock that was never released. Waiting would wait forever (seen on hydrostatic3: frozen
+# a lock that was never released. Waiting would wait forever (seen on mynode: frozen
 # in ensure_mqtt_connect "before trying to get lock" until the watchdog reset the node).
 # So never wait: skip the call, log who holds the lock, and reset only if it stays held.
 _lock_owner: str | None = None

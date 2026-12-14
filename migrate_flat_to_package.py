@@ -322,7 +322,7 @@ def _rearm_wdt_feeder() -> None:
     # Publish the handle where the host's QUIESCE one-liner looks first (the
     # repl globals). Otherwise a second run in the same boot - after an aborted
     # migration - deinits this feeder, finds no WATCHDOG, arms none, and the
-    # wdt resets the device 30s later (seen on hydrostatic0). __main__ is a
+    # wdt resets the device 30s later (seen on mynode). __main__ is a
     # built-in module in MicroPython and *is* the repl globals.
     try:
         import __main__  # type: ignore[import-not-found]

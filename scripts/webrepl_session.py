@@ -122,14 +122,14 @@ def run_cmd(repl: "webrepl.Webrepl", cmd: str, timeout_s: float, echo: bool = Tr
         # out of the device's ~256-byte stdin ring buffer. Only send the next
         # chunk once the previous one has come back, so the buffer can never
         # overflow - it does when the old install keeps the CPU busy (seen on
-        # hydrostatic0: 60 bytes silently lost around offset 256).
+        # mynode: 60 bytes silently lost around offset 256).
         # Interleaved log output only makes us send a little earlier; the
         # in-flight amount stays far below the buffer size either way.
         #
         # Only real echo counts: log lines of a running install arrive as frames
         # of their own and are skipped. Counting them too (as before) made the
         # sender run ahead after a log burst and overflow the buffer again - the
-        # quiesce then arrived cut off and the session hung (hydrostatic3).
+        # quiesce then arrived cut off and the session hung (mynode).
         # Paste mode echoes '\r' as '\r\n=== ', everything else verbatim.
         expected = data.replace(b"\r", b"\r\n=== ")
         exp_pos = 0
