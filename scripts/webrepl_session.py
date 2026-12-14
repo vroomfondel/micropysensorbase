@@ -24,7 +24,8 @@ so without this the caller would sit out the full -T timeout.
 
 exit codes: 0 ok (including an expected reset), 1 usage/connect/login,
             2 Traceback in a command's output, 3 timeout,
-            4 connection closed by the device unexpectedly
+            4 connection closed by the device unexpectedly,
+            5 REPL does not answer at the prompt (no Ctrl-C is sent unless --interrupt)
 """
 
 import argparse
@@ -95,6 +96,52 @@ def read_until(
     return buf
 
 
+class ReplBusy(Exception):
+    pass
+
+
+PROBE_S = 8.0
+INTERRUPT = False  # --interrupt: allow Ctrl-C when the REPL does not answer
+
+
+def ensure_prompt(repl: "webrepl.Webrepl") -> None:
+    """Make sure the REPL loop is alive and at the '>>> ' prompt - WITHOUT a blind Ctrl-C.
+
+    Login and file transfer are handled in C and prove nothing about the REPL. Ctrl-C is
+    only harmless while the REPL idles at the prompt (then it is just a character); while
+    code runs (main.py during boot, a previous command) it raises KeyboardInterrupt there
+    or in a timer callback nested into it - on our nodes that skips lock releases and ends
+    in a deadlock + watchdog reset. So: send CR and wait for a prompt. A paste mode left
+    open by an aborted session shows as '=== ' and is cancelled with Ctrl-C, which is safe
+    there (no code is running in the paste loop). No answer -> give up, do not push."""
+    repl.s.settimeout(2.0)
+    for attempt in (1, 2):
+        repl.ws.writetext(b"\r")
+        buf = b""
+        end = time.monotonic() + PROBE_S
+        while time.monotonic() < end:
+            try:
+                buf += read_frame(repl)
+            except socket.timeout:
+                continue
+            tail = buf[-200:]
+            if tail.rstrip(b" ").endswith(b">>>") or b"\n>>> " in tail:
+                return
+            if b"=== " in tail:
+                print("[i] paste mode left open by an earlier session - cancelling it")
+                repl.ws.writetext(b"\x03")
+                break
+        else:
+            break
+    if INTERRUPT:
+        print("[i] REPL does not answer - sending Ctrl-C as requested (--interrupt)")
+        repl.ws.writetext(b"\x03\x03")
+        time.sleep(0.5)
+        return
+    raise ReplBusy("REPL does not answer at the prompt (busy, starved or in a continuation) - "
+                   "not sending Ctrl-C; retry later or pass --interrupt")
+
+
 def run_cmd(repl: "webrepl.Webrepl", cmd: str, timeout_s: float, echo: bool = True) -> bytes:
     """Run cmd in paste mode (Ctrl-E ... Ctrl-D), flow-controlled by its echo.
 
@@ -108,11 +155,8 @@ def run_cmd(repl: "webrepl.Webrepl", cmd: str, timeout_s: float, echo: bool = Tr
     echoed, and paste mode so that no continuation heuristic or auto-indent is
     involved at all.
     """
+    ensure_prompt(repl)
     repl.s.settimeout(timeout_s)
-    # leave whatever state the REPL is in (e.g. a pending '... ' continuation
-    # or a half-filled paste buffer from an aborted run)
-    repl.ws.writetext(b"\x03\x03")
-    time.sleep(0.3)
     repl.ws.writetext(b"\x05")
     read_until(repl, b"=== ", echo=False)
     data = cmd.encode("utf-8") + b"\r"
@@ -151,11 +195,10 @@ def run_cmd(repl: "webrepl.Webrepl", cmd: str, timeout_s: float, echo: bool = Tr
             repl, PROMPT, echo, expect_reset=any(c in cmd for c in RESET_CMDS), total_s=timeout_s
         )
     except socket.timeout:
-        # do not leave the REPL stuck in paste mode for the next session
-        try:
-            repl.ws.writetext(b"\x03")
-        except Exception:
-            pass
+        # NO Ctrl-C as cleanup: if the command is still running, Ctrl-C raises
+        # KeyboardInterrupt inside it (or inside a timer callback nested in its sleep),
+        # which skips lock releases on the node -> deadlock -> watchdog. A paste mode
+        # left open is detected and cancelled safely by ensure_prompt() next time.
         raise
 
 
@@ -178,10 +221,14 @@ def main() -> int:
     ap.add_argument("-B", "--before", action="append", default=[], help="command to run first, same session")
     ap.add_argument("-t", "--timeout", type=float, default=30.0, help="receive timeout for -B / put / ls (s)")
     ap.add_argument("-T", "--cmd-timeout", type=float, default=300.0, help="receive timeout for 'cmd' (s)")
+    ap.add_argument("--interrupt", action="store_true",
+                    help="send Ctrl-C if the REPL does not answer (can deadlock a running node, see ensure_prompt)")
     ap.add_argument("action", choices=["cmd", "put", "ls"])
     ap.add_argument("args", nargs="*")
     a = ap.parse_args()
 
+    global INTERRUPT
+    INTERRUPT = a.interrupt
     if a.action == "cmd" and len(a.args) != 1:
         ap.error("cmd takes exactly one argument")
     if a.action == "put" and len(a.args) != 2:
@@ -219,6 +266,9 @@ def main() -> int:
     except Reset:
         print("\n[i] device is resetting - connection dropped as expected")
         return 0
+    except ReplBusy as ex:
+        print("\n[e]", ex, file=sys.stderr)
+        return 5
     except socket.timeout:
         print("\n[e] timeout - no data from the device", file=sys.stderr)
         return 3

@@ -15,9 +15,10 @@
 #   esp32config*.local.json   -> /esp32config.local.json
 #
 # Files are uploaded as <name>.tmp and renamed into place only after all arrived.
-# Before the first transfer the device is quiesced (all timers stopped, watchdog fed
-# by a timer), so it cannot reset in the middle of an upload. It therefore stops
-# measuring until the reset at the end (skip with --no-reset).
+# The node keeps running during the transfer (file transfer is handled in C by the
+# WebREPL, the REPL is only needed for the short mkdir/rename/reset commands). No Ctrl-C
+# is ever sent blindly (see scripts/webrepl_session.py ensure_prompt). --quiesce brings
+# back the old behaviour of stopping all timers first.
 #
 # mpy version check: the device is asked for the .mpy version it loads
 # (sys.implementation._mpy) before anything is compiled. An mpy-cross that emits
@@ -52,11 +53,16 @@ usage: $0 --ip <addr> [options] <file>... | --all
   --force            mpy-cross even if the .mpy is newer than the .py
   --mpy-cross <bin>  use this mpy-cross (still checked against the device)
   --dry-run          query the device and compile, but transfer nothing
+  --quiesce          stop the node's timers before the transfer (old behaviour). Not the
+                     default any more: if the session dies afterwards nothing feeds the
+                     watchdog reliably, and the transfer itself does not need it
+  --mpy-version M.S  do not ask the device for its mpy version (saves a session, e.g.
+                     for a device that is only reachable for a few seconds)
 EOF
     exit 1
 }
 
-IP=""; PW=""; CONFIG=""; ALL=false; RESET=true; FORCE=false; MPY_CROSS=""; DRY=false
+IP=""; PW=""; CONFIG=""; ALL=false; RESET=true; FORCE=false; MPY_CROSS=""; DRY=false; FORCE_MPY=""; DO_QUIESCE=false; PAUSE="${DEPLOY_PAUSE_S:-6}"
 FILES=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -67,6 +73,8 @@ while [ $# -gt 0 ]; do
         --no-reset) RESET=false; shift ;;
         --force) FORCE=true; shift ;;
         --dry-run) DRY=true; shift ;;
+        --quiesce) DO_QUIESCE=true; shift ;;
+        --mpy-version) FORCE_MPY="${2:-}"; shift 2 ;;
         --mpy-cross) MPY_CROSS="${2:-}"; shift 2 ;;
         -h|--help) usage ;;
         -*) die "unknown option: $1" ;;
@@ -99,8 +107,8 @@ fi
 
 NEED_MPY=false
 for f in "${FILES[@]}"; do case "${f#./}" in "$PKG"/*.py|"$PKG"/*.mpy) NEED_MPY=true ;; esac; done
-DEV_MPY=""
-if $NEED_MPY; then
+DEV_MPY="$FORCE_MPY"
+if $NEED_MPY && [ -z "$DEV_MPY" ]; then
     echo "== query mpy version of $IP"
     # the marker is split so that the echoed command itself does not match
     raw=$("$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" -t 15 -T 20 cmd \
@@ -196,7 +204,10 @@ if $DRY; then
     exit 0
 fi
 
-session() { "$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" "$@"; }
+# one connection at a time, and a pause after each: the node only notices the closed
+# connection when its main thread polls the sockets again; reconnecting at once can hit
+# the single WebREPL slot while the old connection still occupies it
+session() { local rc=0; "$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" "$@" || rc=$?; sleep "$PAUSE"; return $rc; }
 
 # create the package dir
 PREP="import os
@@ -205,8 +216,12 @@ for d in ('/lib', '$DEV_PKG'):
     except OSError: pass
 "
 echo "== prepare $IP"
-# quiesce once: the timers stay stopped until the reset, later sessions need not repeat it
-session -B "$QUIESCE" cmd "$PREP" || die "prepare failed (WebREPL allows only ONE connection - is another session open?)"
+if $DO_QUIESCE; then
+    # the timers stay stopped until the reset, later sessions need not repeat it
+    session -B "$QUIESCE" cmd "$PREP" || die "prepare failed (WebREPL allows only ONE connection - is another session open?)"
+else
+    session cmd "$PREP" || die "prepare failed (REPL busy, or another WebREPL session open?)"
+fi
 
 # Every file goes to <name>.tmp first. A reset or a dropped connection in the middle of a
 # transfer then leaves a broken .tmp, never a broken module (a half wifi.mpy = no WiFi =
@@ -238,6 +253,7 @@ if $RESET; then
     echo "== reset"
     "$WEBREPL_PY" "$WEBREPL_SESSION" -i "$IP" -p "$PW" cmd "import machine; machine.reset()" || true
 else
-    echo "NOTE: device is quiesced (no measurements) until the next reset."
+    $DO_QUIESCE && echo "NOTE: device is quiesced (no measurements) until the next reset."
+    echo "NOTE: the new files are loaded at the next reset."
 fi
 echo "done: ${#LOCAL[@]} file(s)"
