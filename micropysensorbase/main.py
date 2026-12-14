@@ -5,6 +5,60 @@ import sys
 import micropython
 
 
+def _apply_staged() -> None:
+    """Staged update: put new files next to the live ones as <name>.new with a plain file
+    transfer (no REPL needed), then put /lib/micropysensorbase/staged.json = {"<target>": size, ...}
+    LAST. At the next boot all of them are renamed into place here - only if every .new is
+    complete - and the node resets. Runs before any other package module is imported, uses only
+    os/json/machine, so it works whatever versions the other modules have. A half transferred
+    .new file is simply ignored, the live module is never written to directly."""
+    import os
+    import json
+    import machine as _m
+    marker: str = "/lib/micropysensorbase/staged.json"
+    try:
+        with open(marker) as f:
+            staged: dict = json.load(f)
+    except OSError:
+        return  # nothing staged
+    except Exception as ex:
+        print("staged update: bad marker, ignored:", ex)
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        return
+    try:
+        for target, size in staged.items():
+            if os.stat(target + ".new")[6] != size:
+                raise ValueError(target + ".new has the wrong size")
+    except Exception as ex:
+        print("staged update: incomplete, ignored:", ex)
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        return
+    for target in staged:
+        try:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            os.rename(target + ".new", target)
+            print("staged update:", target)
+        except Exception as ex:
+            print("staged update: rename failed for", target, ex)
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+    print("staged update applied - resetting")
+    _m.reset()  # not via resetlog: its module may just have been replaced
+
+
+_apply_staged()
+
 from . import logging, time
 from .time import sleep  # type: ignore[attr-defined]
 from machine import Timer, WDT
