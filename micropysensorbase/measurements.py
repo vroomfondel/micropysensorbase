@@ -9,6 +9,7 @@ import machine
 
 from . import mqttwrap
 from . import wifi
+from . import resetlog
 from . import config
 
 import _thread
@@ -551,6 +552,8 @@ def measure_masked_arg(arg: int) -> None:
     if WATCHDOG:
         WATCHDOG.feed()
 
+    resetlog.crumb("measure")
+
     # send_data_forced: bool = bool(arg ^ 0b10)
     # send_data_enabled: bool = bool((arg ^ 0b01) >> 1)
 
@@ -563,8 +566,11 @@ def measure_masked_arg(arg: int) -> None:
 
     acquired: bool = False
     try:
-        acquired = lock.acquire()
-        # timeout not implemented https://github.com/micropython/micropython/issues/3332
+        # never wait: everything runs in one thread, and while a send blocks in the socket,
+        # MicroPython runs the next timer callback nested inside it. A blocking acquire here
+        # then waits for the very measurement it is nested in -> deadlock -> watchdog
+        # (seen on mynode: "measure" stuck while publish_one hung on a weak link)
+        acquired = lock.acquire(False)
     except Exception as ex:
         _out = io.StringIO()
         sys.print_exception(ex)
@@ -576,43 +582,49 @@ def measure_masked_arg(arg: int) -> None:
         WATCHDOG.feed()
 
     if not acquired:
-        logger.debug("measurements.py::measure_masked_arg()::FAILED TO ACQUIRE LOCK...")
+        logger.warning("measure: previous measurement still running (send blocked?) - skipped")
         return
 
-    for measuredevice in ["ina", "dht11", "dht22"]:
-        if measuredevice is None:
-            continue
+    try:
+        for measuredevice in ["ina", "dht11", "dht22"]:
+            if measuredevice is None:
+                continue
 
-        try:
-            if measuredevice == "ina" and ina is not None:
-                ina226_measure(
-                    send_data_forced=send_data_forced, send_data_enabled=send_data_enabled
-                )
-            elif measuredevice == "dht11" and dht11 is not None:
-                dht_measure(
-                    dht_measuredevice=dht11,
-                    send_data_forced=send_data_forced,
-                    send_data_enabled=send_data_enabled
-                )
-            elif measuredevice == "dht22" and dht22 is not None:
-                dht_measure(
-                    dht_measuredevice=dht22,
-                    send_data_forced=send_data_forced,
-                    send_data_enabled=send_data_enabled
-                )
+            try:
+                if measuredevice == "ina" and ina is not None:
+                    ina226_measure(
+                        send_data_forced=send_data_forced, send_data_enabled=send_data_enabled
+                    )
+                elif measuredevice == "dht11" and dht11 is not None:
+                    dht_measure(
+                        dht_measuredevice=dht11,
+                        send_data_forced=send_data_forced,
+                        send_data_enabled=send_data_enabled
+                    )
+                elif measuredevice == "dht22" and dht22 is not None:
+                    dht_measure(
+                        dht_measuredevice=dht22,
+                        send_data_forced=send_data_forced,
+                        send_data_enabled=send_data_enabled
+                    )
 
-        except Exception as ex:
-            _out = io.StringIO()
-            sys.print_exception(ex)
-            sys.print_exception(ex, _out)
+            except Exception as ex:
+                _out = io.StringIO()
+                sys.print_exception(ex)
+                sys.print_exception(ex, _out)
 
-            logger.error(_out.getvalue())
+                logger.error(_out.getvalue())
 
-        if WATCHDOG:
-            WATCHDOG.feed()
-
-    logger.debug("measurements.py::measure_masked_arg()::releasing lock")
-    lock.release()
+            if WATCHDOG:
+                WATCHDOG.feed()
+    except KeyboardInterrupt:
+        # Ctrl-C from a (Web)REPL session lands in whatever runs at that moment - also here.
+        # Without the finally the lock stayed held and the next measurement waited forever.
+        logger.warning("measurement interrupted by Ctrl-C")
+    finally:
+        logger.debug("measurements.py::measure_masked_arg()::releasing lock")
+        resetlog.crumb("measure_done")
+        lock.release()
 
 
 logger.debug(f"measurements.py::{measurec}::Before dht_measure definition")

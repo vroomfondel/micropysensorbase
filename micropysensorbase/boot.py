@@ -23,6 +23,9 @@
 # https://github.com/micropython/micropython-lib
 
 from . import config
+# as early as possible: reads what the previous run left in the RTC memory before
+# anything overwrites it (see resetlog.py)
+from . import resetlog
 
 
 from . import logging, time
@@ -142,6 +145,7 @@ meminfo.main()
 # print("boot.py :: utime.time(): ", boottime)
 
 import machine
+logger.info(f"LAST RESET :: {resetlog.LAST}")
 rc = machine.reset_cause()
 
 if rc == machine.PWRON_RESET:

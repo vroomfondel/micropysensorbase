@@ -4,6 +4,7 @@ import sys
 
 import micropython
 
+
 from . import logging, time
 from .time import sleep  # type: ignore[attr-defined]
 from machine import Timer, WDT
@@ -12,6 +13,7 @@ import machine
 from . import mqttwrap
 from . import wifi
 from . import config
+from . import resetlog
 
 import _thread
 
@@ -74,7 +76,28 @@ def reboot_trigger(_: object=None) -> None:
             qos=1,
             reset_if_mqtt_fails=True
         )
-    machine.reset()
+    resetlog.reset("scheduled restart (forcerestart_after_running_seconds)")
+
+
+_last_diag_ms: int = 0
+
+
+def diag() -> None:
+    """health line every 5 s: to the log (udp) and into the RTC memory, so that the
+    lastreset feed shows the state shortly before a crash even if udp died first"""
+    global _last_diag_ms
+    now: int = time.ticks_ms()  # type: ignore[attr-defined]
+    if time.ticks_diff(now, _last_diag_ms) < 5000:  # type: ignore[attr-defined]
+        return
+    _last_diag_ms = now
+    try:
+        rssi: object = wifi.wlan.status("rssi") if wifi.wlan.isconnected() else None
+    except Exception:
+        rssi = "?"
+    d: str = f"up={now // 1000}s mem={gc.mem_free()} rssi={rssi} wst={wifi.wlan.status()}" \
+        + f" conn={wifi.wlan.isconnected()} mqtt={mqttwrap._mqttclient is not None} udp={logging.udp_stats()}"
+    logger.info(f"DIAG {d}")
+    resetlog.set_diag(d)
 
 
 def check_msgs(_: object=None) -> None:
@@ -82,6 +105,11 @@ def check_msgs(_: object=None) -> None:
 
     if WATCHDOG:
         WATCHDOG.feed()
+
+    try:
+        diag()
+    except Exception as dex:
+        logger.error(f"diag failed: {dex}")
 
     if DISABLE_INET:
         return
@@ -94,8 +122,8 @@ def check_msgs(_: object=None) -> None:
 
     acquired: bool = False
     try:
-        acquired = lock.acquire()
-        # timeout not implemented https://github.com/micropython/micropython/issues/3332
+        # never wait (single thread: a held lock is held by ourselves, see mqttwrap._acquire_lock)
+        acquired = lock.acquire(False)
     except Exception as ex:
         _out = io.StringIO()
         sys.print_exception(ex)
@@ -149,12 +177,17 @@ def check_msgs(_: object=None) -> None:
             sys.print_exception(ex, _out)
 
             logger.error(_out.getvalue())
+        except KeyboardInterrupt:
+            # Ctrl-C from a (Web)REPL session lands in whatever runs at that moment - also in
+            # this callback. Not an Exception subclass: without this and the finally the lock
+            # stayed held for good and check_msgs returned early forever (no mqtt commands).
+            logger.warning("check_msgs interrupted by Ctrl-C")
+        finally:
+            lock.release()
     else:
         # not lock acquired
         logger.debug("main.py()::check:msgs::lock NOT acquired...")
         return
-
-    lock.release()
 
     if WATCHDOG:
         WATCHDOG.feed()
@@ -295,6 +328,20 @@ def whoami() -> str:
     return ret
 
 
+def publish_last_reset() -> None:
+    """why did the previous run end? retained on the lastreset feed (see resetlog.py)"""
+    try:
+        import json
+        d: dict = dict(resetlog.LAST)
+        d["boot_at"] = time.getisotimenow()
+        feed: str = mqttwrap.get_feed("lastresetfeed") if "lastresetfeed" in config.get_config_data_dict(config.data, "mosquitto") \
+            else mqttwrap.format_with_clientid("esp32/{clientid}/lastreset")  # type: ignore
+        logger.info(f"last reset: {d}")
+        mqttwrap.publish_one(topic=feed, msg=json.dumps(d), retain=True, qos=0, reset_if_mqtt_fails=True)
+    except Exception as ex:
+        logger.error(f"could not publish the last reset: {ex}")
+
+
 def setup_wifi_and_mqtt(mqtt_connect_timeout_s: int| None=30) -> None:
     global mainc
 
@@ -311,9 +358,11 @@ def setup_wifi_and_mqtt(mqtt_connect_timeout_s: int| None=30) -> None:
         logger.debug(f"main.py::{mainc}::BEFORE mqttwrap.ensure_mqtt_catch_reset()")
         mainc += 1
         mqttwrap.ensure_mqtt_catch_reset(watchdog=None, mqtt_connect_timeout_s=mqtt_connect_timeout_s)  # without WATCHDOG for the first run!
+        publish_last_reset()
 
     logger.debug(f"main.py::{mainc}::After INET_CHECK")
     mainc += 1
+
 
 def main() -> None:
     logger.debug("START::main.py::main()")

@@ -19,6 +19,10 @@ if "wifi_power_save" in config.data and not config.get_config_data_bool(config.d
 wlan_scanlist: list[str] = ["wifi1", "wifi2", "wifi3"]
 
 from micropysensorbase import logging, time
+from . import resetlog
+
+# an unexpected exception in ensure_wifi() is retried; reset only if it persists
+_wifi_budget = resetlog.FailureBudget("wifi", 300)
 
 logger = logging.get_logger(__name__)
 logger.setLevel(logging.DEBUG)
@@ -102,6 +106,9 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     # 0 = ohne Frist (altes Verhalten); sonst gibt ensure_wifi None zurück und ensure_wifi_catch_reset setzt zurück
     timeout_s: int = config.get_config_data_int(config.data, "wifi_connect_timeout_s") if "wifi_connect_timeout_s" in config.data else 600
     started_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
+
+    if not wlan.isconnected():
+        resetlog.crumb("wifi_connect")
 
     # wifi_select_by_rssi (default false): try the configured SSIDs strongest first instead of
     # strictly in the order wifi1 > wifi2 > wifi3. SSIDs not seen in the scan come last, in config order.
@@ -234,28 +241,24 @@ def update_udplog() -> None:
 def ensure_wifi_catch_reset(reset_if_wifi_fails: bool = True, watchdog: machine.WDT|None = None) -> tuple:
     try:
         ret: tuple|None = ensure_wifi(watchdog=watchdog)
-        if ret is None:
-            raise Exception("WIFI FAILED")
-        return ret
     except Exception as ex:
-        _timestring = time.getisotimenow()
-
         _out = io.StringIO()
         sys.print_exception(ex)
         sys.print_exception(ex, _out)
-
         logger.error(_out.getvalue())
 
         if reset_if_wifi_fails:
-            logger.info("RESETTING... in 60s")
-            # WDT füttern, sonst setzt der Watchdog (30 s) vorher zurück statt des geplanten Resets
-            for _ in range(60):
-                if watchdog:
-                    watchdog.feed()
-                time.sleep(1)  # type: ignore[attr-defined]
-            machine.reset()
+            _wifi_budget.fail(f"{type(ex).__name__}: {ex}")  # resets only if it keeps failing
+        return None, None, None, None, None
 
-    return None, None, None, None, None
+    if ret is None:
+        # ensure_wifi() already tried every slot for wifi_connect_timeout_s - give up
+        if reset_if_wifi_fails:
+            resetlog.reset("wifi: no connection within wifi_connect_timeout_s")
+        return None, None, None, None, None
+
+    _wifi_budget.ok()
+    return ret
 
 def start_web_repl() -> None:
     import webrepl

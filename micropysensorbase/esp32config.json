@@ -43,6 +43,7 @@
 
         "lwtfeed": "esp32/{clientid}/LWT",
         "statusfeed": "esp32/{clientid}/status",
+        "lastresetfeed": "esp32/{clientid}/lastreset",
         "controlfeed": "esp32/{clientid}/control",
 
         "loggingfeed": "esp32/{clientid}/logging",
@@ -157,6 +158,9 @@
     },
 
     "forcerestart_after_running_seconds": 86400,
+    "crashloop_min_uptime_s": 120,
+    "crashloop_max_short_boots": 3,
+    "mqtt_fail_reset_after_s": 300,
     "wifi_select_by_rssi": false,
     "wifi_power_save": true,
     "udplog": {

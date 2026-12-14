@@ -6,6 +6,7 @@ import sys
 import io
 
 from . import logging, time
+from . import resetlog
 
 logger = logging.get_logger(__name__)
 logger.setLevel(logging.INFO)
@@ -86,6 +87,22 @@ if config.ENABLE_LOCK:
 # a lock that was never released. Waiting would wait forever (seen on mynode: frozen
 # in ensure_mqtt_connect "before trying to get lock" until the watchdog reset the node).
 # So never wait: skip the call, log who holds the lock, and reset only if it stays held.
+# mqtt errors: drop the connection and reconnect on the next call; reset only when
+# mqtt keeps failing without a single success for mqtt_fail_reset_after_s (default 300)
+_mqtt_budget = resetlog.FailureBudget(
+    "mqtt",
+    config.get_config_data_int(config.data, "mqtt_fail_reset_after_s") if "mqtt_fail_reset_after_s" in config.data else 300,
+)
+
+
+def _mqtt_failed(where: str, ex: BaseException) -> None:
+    _out = io.StringIO()
+    sys.print_exception(ex, _out)
+    logger.error(f"{where} failed, dropping the mqtt connection: {_out.getvalue()}")
+    drop_client()
+    _mqtt_budget.fail(f"{where}: {type(ex).__name__} {ex}")
+
+
 _lock_owner: str | None = None
 _lock_skips: int = 0
 LOCK_MAX_SKIPS: int = 40  # ~2 min at the 3 s check_msgs period
@@ -100,8 +117,7 @@ def _acquire_lock(who: str) -> bool:
     _lock_skips += 1
     logger.warning(f"{who}: mqtt lock held by {_lock_owner} - skipping ({_lock_skips}x)")
     if _lock_skips > LOCK_MAX_SKIPS:
-        logger.error(f"mqtt lock held by {_lock_owner} for {_lock_skips} calls - resetting")
-        machine.reset()
+        resetlog.reset(f"mqtt lock held by {_lock_owner} for {_lock_skips} calls")
     return False
 
 
@@ -220,6 +236,7 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
             watchdog.feed()
 
         if _mqttclient is None:
+            resetlog.crumb("mqtt_connect")
             _mqttclient = MQTTClientSimple(
                 client_id=get_client_id(),
                 server=config.data["mosquitto"]["MOSQUITTO_HOST"],  # type: ignore
@@ -304,21 +321,15 @@ def drop_client() -> None:
 def ensure_mqtt_catch_reset(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None, mqtt_connect_timeout_s: float|None = None) -> None:
     try:
         ensure_mqtt_connect(watchdog=watchdog, timeout_s=mqtt_connect_timeout_s)
+        resetlog.crumb("mqtt_idle")
     except Exception as ex:
-        _timestring = time.getisotimenow()
-
-        _out = io.StringIO()
-        sys.print_exception(ex)
-        sys.print_exception(ex, _out)
-
-        logger.error(_out.getvalue())
-
+        # also drops the half-built client: before, a failed connect() left _mqttclient set
+        # and the node never tried to connect again
         if reset_if_mqtt_fails:
-            logger.debug("RESETTING...in 60s")
-            if watchdog:
-                logger.debug("\tor if watchdog kicks in")
-            time.sleep(60)  # type: ignore[attr-defined]
-            machine.reset()
+            _mqtt_failed("mqtt_connect", ex)
+        else:
+            drop_client()
+            raise
 
 
 def value_to_mqtt_string(
@@ -331,7 +342,8 @@ def value_to_mqtt_string(
     return json.dumps(d)
 
 
-def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> None:
+def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> bool:
+    """True if the publish was handed to the socket (False: not connected / lock busy / failed)"""
     global _lastping, _mqttclient, lock
 
     qos = min(qos, _qos_max)
@@ -339,32 +351,26 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
     if watchdog:
         watchdog.feed()
 
+    if _mqttclient is None:
+        logger.warning(f"publish_one {topic=}: not connected - skipped")
+        return False
     if not _acquire_lock("publish_one"):
-        return
+        return False
     try:
         if watchdog:
             watchdog.feed()
 
-        # assert _mqttclient is not None
+        resetlog.crumb("mqtt_publish")
         if reset_if_mqtt_fails:
             try:
                 _mqttclient.publish(topic=topic, msg=msg, retain=retain, qos=qos)  #type: ignore
+                _mqtt_budget.ok()
             except Exception as iex:
-                _timestring = time.getisotimenow()
-
-                _out = io.StringIO()
-                sys.print_exception(iex)
-                sys.print_exception(iex, _out)
-
-                logger.error(_out.getvalue())
-
-                logger.debug("RESETTING...in 30s")
-                if watchdog:
-                    logger.debug("\tor if watchdog kicks in")
-                time.sleep(30)  # type: ignore[attr-defined]
-                machine.reset()
+                _mqtt_failed("publish", iex)
+                return False
         else:
             _mqttclient.publish(topic=topic, msg=msg, retain=retain, qos=qos)  #type: ignore
+        resetlog.crumb("mqtt_idle")
     finally:
         _release_lock()
 
@@ -373,6 +379,7 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
 
     if watchdog:
         watchdog.feed()
+    return True
 
 
 def check_msg(watchdog: machine.WDT|None = None) -> None:
@@ -380,14 +387,17 @@ def check_msg(watchdog: machine.WDT|None = None) -> None:
     if watchdog:
         watchdog.feed()
 
+    if _mqttclient is None:
+        return
     if not _acquire_lock("check_msg"):
         return
     try:
         if watchdog:
             watchdog.feed()
 
-        # assert _mqttclient is not None
+        resetlog.crumb("mqtt_check_msg")
         _mqttclient.check_msg()  # type: ignore
+        resetlog.crumb("mqtt_idle")
     finally:
         _release_lock()
 
@@ -399,6 +409,8 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
     global _lastping, lock, _mqttclient
     now: int = time.time()  # type: ignore[attr-defined]
     logger.debug("mqttwrap::ping()::trying to get lock...")
+    if _mqttclient is None:
+        return
     if not _acquire_lock("ping"):
         return
     try:
@@ -407,26 +419,17 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
             watchdog.feed()
 
         # assert _mqttclient is not None
+        resetlog.crumb("mqtt_ping")
         if reset_if_mqtt_fails:
             try:
                 _mqttclient.ping()  # type: ignore
+                _mqtt_budget.ok()
             except Exception as ex:
-                _timestring = time.getisotimenow()
-
-                _out = io.StringIO()
-                sys.print_exception(ex)
-                sys.print_exception(ex, _out)
-
-                logger.error(_out.getvalue())
-
-                logger.debug("RESETTING...in 30s")
-                if watchdog:
-                    logger.debug("\tor if watchdog kicks in...")
-
-                time.sleep(30)  # type: ignore[attr-defined]
-                machine.reset()
+                _mqtt_failed("ping", ex)
+                return
         else:
             _mqttclient.ping()  # type: ignore
+        resetlog.crumb("mqtt_idle")
 
         _lastping = now
 
@@ -456,7 +459,7 @@ def send_status_to_mosquitto(include_wifi_scan: bool = True, watchdog: machine.W
             "ip": ifconfig[0],
             "subnet": ifconfig[1],
             "gateway": ifconfig[2],
-            "dns": ifconfig[2],
+            "dns": ifconfig[3],
             "strength": wifi.get_wifi_strength(),
             "config": wifi.get_wifi_config(),
         }
@@ -528,23 +531,9 @@ def check_msgs(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = No
             check_msg(watchdog=watchdog)
             ping_if_needed(threshhold=10, reset_if_mqtt_fails=True, watchdog=watchdog)
         except OSError as ex:
-            if ex.errno == -1:
-                _out = io.StringIO()
-                sys.print_exception(ex)
-                sys.print_exception(ex, _out)
-
-                logger.error(_out.getvalue())
-
-                logger.debug("RESETTING...in 30s")
-                if watchdog:
-                    logger.debug("\tor if watchdog kicks in...")
-                time.sleep(30)  # type: ignore[attr-defined]
-                machine.reset()
-            else:
-                _out = io.StringIO()
-                sys.print_exception(ex, _out)
-                logger.error(f"check_msg failed, dropping the mqtt connection: {_out.getvalue()}")
-                drop_client()
+            # -1: connection closed by the broker; anything else (timeout, ...) leaves the
+            # stream out of sync - both: reconnect on the next call
+            _mqtt_failed("check_msg", ex)
     else:
         check_msg(watchdog=watchdog)
         ping_if_needed(threshhold=10, reset_if_mqtt_fails=False, watchdog=watchdog)

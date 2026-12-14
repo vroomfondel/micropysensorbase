@@ -10,6 +10,7 @@
     ["micropysensorbase/wifi.py", "micropysensorbase/wifi.py"],
 
     ["micropysensorbase/logging.py", "micropysensorbase/logging.py"],
+    ["micropysensorbase/resetlog.py", "micropysensorbase/resetlog.py"],
     ["micropysensorbase/meminfo.py", "micropysensorbase/meminfo.py"],
     ["micropysensorbase/mqttwrap.py", "micropysensorbase/mqttwrap.py"],
 
