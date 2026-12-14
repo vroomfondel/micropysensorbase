@@ -495,11 +495,29 @@ def setup_safe(source: str) -> None:
     global _safe_started_ms, _safe_failsafe_s
     logger.warning(f"SAFE MODE ({source}): no watchdog, no measurements")
     _safe_started_ms = time.ticks_ms()  # type: ignore[attr-defined]
-    if source == "crashloop":
-        _safe_failsafe_s = config.get_config_data_int(config.data, "failsafe_duration_s") \
-            if "failsafe_duration_s" in config.data else 1800
+    # every safe mode is limited, not only the crash-loop failsafe: a safe mode from a retained
+    # bootcontrol message stayed until the 3 h forced restart otherwise
+    _safe_failsafe_s = config.get_config_data_int(config.data, "failsafe_duration_s") \
+        if "failsafe_duration_s" in config.data else 1800
     msgtimer.init(period=SAFE_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=safe_callback)
     start_force_restart_timers()
+    # the failsafe-over reset above runs in safe_job, i.e. only while the scheduler works. Safe mode
+    # has no watchdog, so a hang there (e.g. a blocking socket call) lasted until the forced-restart
+    # hard timer. A hard timer of its own (runs in the ISR, needs no scheduler) bounds that.
+    # Overrides the forced-restart hard timer started above - it fires much earlier anyway.
+    safe_hard_s: int = config.get_config_data_int(config.data, "safe_hard_reset_s") \
+        if "safe_hard_reset_s" in config.data else _safe_failsafe_s + 600
+    if safe_hard_s > 0:
+        try:
+            reboothardtimer.init(
+                period=safe_hard_s * 1_000,
+                mode=machine.Timer.ONE_SHOT,
+                callback=reboot_hard_callback,
+                hard=True,  # type: ignore[call-arg]
+            )
+            logger.warning(f"SAFE MODE: leaving after {_safe_failsafe_s}s, hard reset after {safe_hard_s}s")
+        except TypeError as ex:
+            logger.error(f"safe mode hard reset timer not available: {ex}")
 
 
 def apply_bootcontrol() -> tuple[str, str]:
