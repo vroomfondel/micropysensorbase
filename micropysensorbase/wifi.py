@@ -8,9 +8,10 @@ import ubinascii
 wlan = network.WLAN(network.STA_IF)
 wlan.active(True)
 
-# "wifi_power_save": false -> no modem sleep (more current, but on a weak link the
-# sleeping radio is a known source of stalls in the network stack)
-if "wifi_power_save" in config.data and not config.get_config_data_bool(config.data, "wifi_power_save"):
+# "wifi_power_save": false (default, also when the key is missing) -> no modem sleep
+# (more current, but on a weak link the sleeping radio is a known source of stalls in
+# the network stack). Set it to true to keep the ESP-IDF default modem sleep.
+if not ("wifi_power_save" in config.data and config.get_config_data_bool(config.data, "wifi_power_save")):
     try:
         wlan.config(pm=network.WLAN.PM_NONE)  # type: ignore[attr-defined]
     except Exception as _pmex:

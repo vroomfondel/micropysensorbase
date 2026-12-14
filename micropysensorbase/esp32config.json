@@ -165,7 +165,7 @@
     "crashloop_max_short_boots": 3,
     "mqtt_fail_reset_after_s": 300,
     "wifi_select_by_rssi": false,
-    "wifi_power_save": true,
+    "wifi_power_save": false,
     "udplog": {
         "enabled": false,
         "port": 5140,
