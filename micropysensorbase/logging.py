@@ -54,6 +54,9 @@ class LogRecord:
         self.ct: float = time.time()  # type: ignore[attr-defined]
         self.msecs: int = int((self.ct - int(self.ct)) * 1000)
         self.asctime: str|None = None
+        # line as formatted for the first handler, reused by the others if they share the formatter
+        self.formatted: str|None = None
+        self.formatted_by: object = None
 
 
 class Handler:
@@ -72,7 +75,12 @@ class Handler:
 
     def format(self, record: LogRecord) -> str:
         assert self.formatter is not None
-        return self.formatter.format(record)
+        if record.formatted is not None and record.formatted_by is self.formatter:
+            return record.formatted
+        line: str = self.formatter.format(record)
+        record.formatted = line
+        record.formatted_by = self.formatter
+        return line
 
 
 class StreamHandler(Handler):
@@ -164,13 +172,22 @@ class Formatter:
         super().__init__()
         self.fmt = _default_fmt if fmt is None else fmt
         self.datefmt = _default_datefmt if datefmt is None else datefmt
+        # (second, formatted time): localtime()+strftime() only once per second, not per line.
+        # One tuple, swapped as a whole, because the mqtt worker thread logs too.
+        self._tcache: tuple[int, str|None] = (-1, None)
 
     def uses_time(self) -> bool:
         return "asctime" in self.fmt
 
     def format_time(self, datefmt: str, record: LogRecord) -> str|None:
         if hasattr(time, "strftime"):
-            return time.strftime(datefmt, time.localtime(record.ct)) # type: ignore
+            sec: int = int(record.ct)
+            cached = self._tcache
+            if cached[0] == sec:
+                return cached[1]
+            asctime: str = time.strftime(datefmt, time.localtime(record.ct)) # type: ignore
+            self._tcache = (sec, asctime)
+            return asctime
         return None
 
     def format(self, record: LogRecord) -> str:
