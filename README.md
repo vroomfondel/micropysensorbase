@@ -55,12 +55,21 @@ to support additional sensors and use-cases.
   4) Uptime‑Kuma (or similar) monitors device and pump activity for alerting
 
 - Configuration
-  - Central JSON config (`esp32config.json` or `esp32config.local.json`) governs Wi‑Fi networks, MQTT broker
-    credentials, I2C pin mapping, and sensor specifics (shunt value, expected current range, etc.).
-  - Behavior can be adapted per device without code changes by distributing a device‑local JSON file.
+  - Central JSON config governs Wi‑Fi networks, MQTT broker credentials, I2C pin mapping, and sensor specifics
+    (shunt value, expected current range, etc.). Hardware is switched on with `<section>.enabled` flags, never
+    by a code change.
+  - Three layers, merged at boot: `micropysensorbase/esp32config.json` (checked in, placeholders, the schema of
+    record) ← `esp32config.local.json` (gitignored, your secrets) ← the section inside the local config whose
+    key is the device's Wi‑Fi MAC without colons. One local file can therefore configure a whole fleet.
+  - For memory-constrained nodes a compact per-device config can be generated on the host, see
+    [Compact per-device configs](#compact-per-device-configs).
 
 - Reliability and operations
   - Designed to run unattended in outdoor enclosures; on boot, devices connect, read, and publish on a schedule.
+  - Hardware watchdog, a daily scheduled restart and retry budgets instead of immediate resets; every reset
+    reports its reason and the last program phase on the next boot (`lastreset` topic).
+  - Boot modes (`normal`, `nomeasure`, `safe`, `update`) can be set remotely through a retained MQTT message;
+    a node that keeps crashing shortly after boot falls back to safe mode on its own.
   - Example Node‑RED flows include basic normalization and can be extended for fault detection.
   - Power draw of pumps can be correlated using separate smart plugs (e.g., Tasmota) to verify actuation events.
 
@@ -122,14 +131,47 @@ to support additional sensors and use-cases.
 
 ### Installing
 
-* install a fresh version of micropython on an esp32 with wifi capabilities 
-* copy over all files found in this repo to the device
-* either adapt esp32config.json or create a copy of esp32config.json named as esp32config.local.json and adapt settings therein such as:
+* install a fresh version of micropython on an esp32 with wifi capabilities (currently used: 1.29.0)
+* create `esp32config.local.json` next to this README (start from a copy of
+  `micropysensorbase/esp32config.json`) and adapt settings therein such as:
   * wifi-networks credentials
   * mqtt-broker credentials
+  * webrepl password
   * enable i2c and set pins appropriately
-  * enable INA226 and set shunt and expected amps appropriately 
-  * create proper logic in node red/monitoring in uptime-kuma
+  * enable INA226 and set shunt and expected amps appropriately
+* copy the code to the device. [package.json](package.json) lists every file that ships; the modules go to
+  `/lib/micropysensorbase`, `boot.py`, `main.py` and `esp32config.local.json` to `/`:
+  * via USB: `./deploy_locally.sh` (compiles with `mpy-cross`, copies with `mpremote`)
+  * over the air to a running node: `./deploy_webrepl.sh --ip <addr> --all` (or single files)
+  * from the device itself: `import mip; mip.install("github:vroomfondel/micropysensorbase")`
+* create proper logic in node red/monitoring in uptime-kuma
+
+#### Compact per-device configs
+
+A fleet config with a section per device is convenient, but each node has to parse all of it at boot.
+`scripts/make_device_configs.py` does the merge on the host and writes one small, complete file per device to
+`device_configs/<hostname>/esp32config.local.json` (marked `"config_complete": true`). The node then loads only
+that file and skips the base config. The files contain your secrets and are gitignored.
+
+```bash
+scripts/make_device_configs.py                 # every device of esp32config.local.json
+scripts/make_device_configs.py --match hydro   # only hostnames containing "hydro"
+
+# regenerate and upload to a running node over WebREPL (as .tmp, size-checked, renamed)
+scripts/push_device_config.py mynode           # active at the next boot
+scripts/push_device_config.py mynode --reset   # plus a restart that does not count as a crash
+scripts/push_device_config.py mynode --ip 192.168.1.42
+```
+
+Re-run it after every change to the fleet config.
+
+### Remote maintenance
+
+* `scripts/bootcontrol.sh mynode show|safe|nomeasure|update|normal|send <word>` - set the boot mode of a node
+  through a retained MQTT message, or send a command (`reboot`, `switchap`, `rescanwifi`) to the running node
+* `deploy_webrepl.sh` - compile and upload single modules or everything to a running node
+* `scripts/udplog_receiver.py` - receive the optional UDP copy of the log (config section `udplog`,
+  off by default)
 
 ### Executing program
 
@@ -182,9 +224,7 @@ Inspiration, code snippets, etc.
 * exception-handling // stacktrace-printing has a lot of duplicated code throughout the codebase
 * use more subflows in nodered and not just copy-paste custom-nodes :slightly_frowning_face:
 * provide (fritzing?!) wiring diagram maybe ?!
-* make a 3d printed enclosure which better suits the circuitry (at the moment I just 
-  threw that in an plastik bag into the outdoor-box)
-* make a PCB
+* freeze the modules into the firmware (or use romfs) to get the bytecode out of the heap
 
 
 ## "Bonus content"

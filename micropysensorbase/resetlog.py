@@ -29,6 +29,10 @@ _crumb: str = "boot"
 _wcrumb: str = ""
 _diag: str = ""
 _benign: bool = False
+# set by reset(): from then on only reset() itself may write the record. Otherwise a crumb()/wcrumb()/
+# set_diag() from a timer callback or the mqtt worker during reset()'s sleep overwrites the reason
+# and benign flag with ""/0 - the benign restart then counts as a crash (seen: reason=null).
+_resetting: bool = False
 _short: int = 0  # SHORT_BOOTS of this boot, stored in every record
 _boot_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
 
@@ -84,7 +88,9 @@ def _cfg_int(key: str, default: int) -> int:
     return default
 
 
-def _write_rtc_memory(reason: str, benign: bool = False) -> None:
+def _write_rtc_memory(reason: str, benign: bool = False, final: bool = False) -> None:
+    if _resetting and not final:
+        return
     try:
         _rtc.memory(_encode(_crumbs(), reason, _uptime_s(), benign, _short, _diag))  # type: ignore[attr-defined]
     except Exception:
@@ -160,9 +166,14 @@ def failsafe_requested() -> bool:
 def reset(reason: str, benign: bool = False) -> None:
     """every intentional reset goes through here, so the next boot can report why.
     benign=True: a wanted restart (command, update, schedule) - must not count as a crash"""
+    global _resetting
     logger.error(f"RESET: {reason} (phase {_crumbs()}, up {_uptime_s()}s)")
-    _write_rtc_memory(reason.replace("|", "/"), benign)
+    _resetting = True
+    reason = reason.replace("|", "/")
+    _write_rtc_memory(reason, benign, final=True)
     time.sleep(0.2)  # type: ignore[attr-defined]  # let the log line get out (uart/udp)
+    # again: a write of another thread that was already past the _resetting check may have landed late
+    _write_rtc_memory(reason, benign, final=True)
     machine.reset()
 
 
