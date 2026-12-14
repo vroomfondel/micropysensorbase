@@ -502,7 +502,7 @@ def setup_safe(source: str) -> None:
     # every safe mode is limited, not only the crash-loop failsafe: a safe mode from a retained
     # bootcontrol message stayed until the 3 h forced restart otherwise
     _safe_failsafe_s = config.get_config_data_int(config.data, "failsafe_duration_s") \
-        if "failsafe_duration_s" in config.data else 1800
+        if "failsafe_duration_s" in config.data else 600
     mqttwrap.start_thread(reset_if_mqtt_fails=False)
     msgtimer.init(period=SAFE_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=safe_callback)
     start_force_restart_timers()
