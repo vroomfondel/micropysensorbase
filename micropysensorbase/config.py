@@ -128,44 +128,14 @@ def update_deep(base: dict|list, u: dict|list) -> dict|list:
     return base
 
 
-try:
-    logger.info(f"Trying to read esp32config.json relative to {__file__}")
-    # fn = "esp32config.json"
-    fn: str = __file__
-    fn = fn.rstrip("/config.py")
-    logger.debug(f"{fn=}")
-    fn = fn.rstrip("/config.mpy")
-    logger.debug(f"{fn=}")
-    fn = fn + "/esp32config.json"
-    logger.debug(f"{fn=}")
-
-    with open(fn) as fp:
-        data = json.load(fp)
-except Exception as ex:
-    import sys
-    import io
-
-    _out = io.StringIO()
-    sys.print_exception(ex)
-    sys.print_exception(ex, _out)
-
-    logger.error(_out.getvalue())
-
+# 1. the local config, if there is one
+data_local: dict | None = None
 for lf in ["/esp32config.local.json", "../esp32config.local.json", "esp32config.local.json"]:
     if file_exists(lf):
         logger.info(f"Loading {lf}")
         try:
             with open(lf) as fp:
                 data_local = json.load(fp)
-
-                if REPLACE_CONFIG_WITH_LOCAL_CONFIG_IF_EXISTS:
-                    data = data_local
-                elif UPDATE_CONFIG_WITH_LOCAL_CONFIG_IF_EXISTS and data is not None:
-                    data = update_deep(data, data_local)  # type: ignore
-
-                del data_local
-
-
         except Exception as ex:
             import sys
             import io
@@ -177,6 +147,56 @@ for lf in ["/esp32config.local.json", "../esp32config.local.json", "esp32config.
             logger.error(_out.getvalue())
 
         break
+
+if isinstance(data_local, dict) and data_local.get("config_complete") is True:
+    # 2a. a complete per-device config (scripts/make_device_configs.py: base + local + the section of
+    # this MAC already merged on the host, the other devices left out). Nothing to merge here, so
+    # the base esp32config.json is not even parsed - that saves the heap for it and for the merge.
+    logger.info("local config is complete (config_complete) - not loading the base esp32config.json")
+    data = data_local
+else:
+    # 2b. as before: the base config from the package, the local config merged over it
+    try:
+        logger.info(f"Trying to read esp32config.json relative to {__file__}")
+        # fn = "esp32config.json"
+        fn: str = __file__
+        fn = fn.rstrip("/config.py")
+        logger.debug(f"{fn=}")
+        fn = fn.rstrip("/config.mpy")
+        logger.debug(f"{fn=}")
+        fn = fn + "/esp32config.json"
+        logger.debug(f"{fn=}")
+
+        with open(fn) as fp:
+            data = json.load(fp)
+    except Exception as ex:
+        import sys
+        import io
+
+        _out = io.StringIO()
+        sys.print_exception(ex)
+        sys.print_exception(ex, _out)
+
+        logger.error(_out.getvalue())
+
+    if data_local is not None:
+        try:
+            if REPLACE_CONFIG_WITH_LOCAL_CONFIG_IF_EXISTS:
+                data = data_local
+            elif UPDATE_CONFIG_WITH_LOCAL_CONFIG_IF_EXISTS and data is not None:
+                data = update_deep(data, data_local)  # type: ignore
+        except Exception as ex:
+            import sys
+            import io
+
+            _out = io.StringIO()
+            sys.print_exception(ex)
+            sys.print_exception(ex, _out)
+
+            logger.error(_out.getvalue())
+
+data_local = None
+gc.collect()
 
 
 
