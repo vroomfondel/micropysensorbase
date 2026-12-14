@@ -13,10 +13,8 @@ logger.debug("STARTING boot_ssd.py")
 import machine
 import config
 
-from ssd1306 import SSD1306_I2C
-from sh1106 import SH1106_I2C
-
-ssd: SH1106_I2C | SSD1306_I2C | None = None
+# display drivers are imported in setup_pins(), only the one that is enabled
+ssd: SH1106_I2C | SSD1306_I2C | None = None  # type: ignore
 
 sdapin: machine.Pin | None = None
 sclpin: machine.Pin | None = None
@@ -58,6 +56,7 @@ def setup_pins() -> None:
             if "flip_en" in ssd1306 and config.get_config_data_bool(ssd1306, "flip_en"):
                 flip_en = True
 
+            from ssd1306 import SSD1306_I2C
             ssd = SSD1306_I2C(
                 width=config.get_config_data_int(ssd1306, "width"),
                 height=config.get_config_data_int(ssd1306, "height"),
@@ -78,6 +77,7 @@ def setup_pins() -> None:
             if "flip_en" in sh1106 and config.get_config_data_bool(sh1106, "flip_en"):
                 flip_en = True
 
+            from sh1106 import SH1106_I2C
             ssd = SH1106_I2C(
                 width=config.get_config_data_int(sh1106, "width"),
                 height=config.get_config_data_int(sh1106, "height"),
