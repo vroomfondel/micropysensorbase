@@ -44,6 +44,8 @@ class MQTTClientSimple(umqtt.simple.MQTTClient):
         self.sock.settimeout(_sock_timeout_s)
         if res:
             _last_rx_ms = time.ticks_ms()  # type: ignore[attr-defined]
+            if _checking:
+                _crumb("mqtt_check_msg")  # only now: the rest of the packet is read with a timeout
         if res is None:
             return None  # type: ignore
         if res == b"":
@@ -163,6 +165,17 @@ CONNECT_BACKOFF_MIN_MS: int = 2_000
 CONNECT_BACKOFF_MAX_MS: int = 30_000
 _connect_backoff_ms: int = 0
 _next_connect_ms: int = 0
+
+
+_checking: bool = False  # inside check_msg(): wait_msg sets the crumb once data really arrives
+
+
+def _crumb(phase: str) -> None:
+    """breadcrumb of whoever owns the socket: the worker thread has its own (see resetlog.wcrumb)"""
+    if _thread_mode:
+        resetlog.wcrumb(phase)
+    else:
+        resetlog.crumb(phase)
 
 
 def _routed() -> bool:
@@ -481,7 +494,7 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
             watchdog.feed()
 
         if _mqttclient is None:
-            resetlog.crumb("mqtt_connect")
+            _crumb("mqtt_connect")
             _mqttclient = MQTTClientSimple(
                 client_id=get_client_id(),
                 server=config.data["mosquitto"]["MOSQUITTO_HOST"],  # type: ignore
@@ -580,7 +593,7 @@ def ensure_mqtt_catch_reset(reset_if_mqtt_fails: bool = True, watchdog: machine.
         return  # the worker thread connects
     try:
         ensure_mqtt_connect(watchdog=watchdog, timeout_s=mqtt_connect_timeout_s)
-        resetlog.crumb("mqtt_idle")
+        _crumb("mqtt_idle")
     except Exception as ex:
         # also drops the half-built client: before, a failed connect() left _mqttclient set
         # and the node never tried to connect again
@@ -623,7 +636,7 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
         if watchdog:
             watchdog.feed()
 
-        resetlog.crumb("mqtt_publish")
+        _crumb("mqtt_publish")
         if reset_if_mqtt_fails:
             try:
                 _mqttclient.publish(topic=topic, msg=msg, retain=retain, qos=qos)  #type: ignore
@@ -633,7 +646,7 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
                 return False
         else:
             _mqttclient.publish(topic=topic, msg=msg, retain=retain, qos=qos)  #type: ignore
-        resetlog.crumb("mqtt_idle")
+        _crumb("mqtt_idle")
     finally:
         _release_lock()
 
@@ -646,7 +659,7 @@ def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_i
 
 
 def check_msg(watchdog: machine.WDT|None = None) -> None:
-    global _mqttclient
+    global _mqttclient, _checking
     if watchdog:
         watchdog.feed()
     if _routed():
@@ -660,9 +673,16 @@ def check_msg(watchdog: machine.WDT|None = None) -> None:
         if watchdog:
             watchdog.feed()
 
-        resetlog.crumb("mqtt_check_msg")
-        _mqttclient.check_msg()  # type: ignore
-        resetlog.crumb("mqtt_idle")
+        # no crumb before the read: it is non-blocking, and with nothing to read (the normal case,
+        # 5x per second in the worker) two crumbs here rewrote the rtc memory on every loop.
+        # wait_msg sets "mqtt_check_msg" when a packet starts; the "mqtt_idle" below then resets it
+        # and does nothing if the phase did not change.
+        _checking = True
+        try:
+            _mqttclient.check_msg()  # type: ignore
+        finally:
+            _checking = False
+        _crumb("mqtt_idle")
     finally:
         _release_lock()
 
@@ -686,7 +706,7 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
             watchdog.feed()
 
         # assert _mqttclient is not None
-        resetlog.crumb("mqtt_ping")
+        _crumb("mqtt_ping")
         _last_pingreq_ms = time.ticks_ms()  # type: ignore[attr-defined]
         if reset_if_mqtt_fails:
             try:
@@ -697,7 +717,7 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
                 return
         else:
             _mqttclient.ping()  # type: ignore
-        resetlog.crumb("mqtt_idle")
+        _crumb("mqtt_idle")
 
         _lastping = now
 

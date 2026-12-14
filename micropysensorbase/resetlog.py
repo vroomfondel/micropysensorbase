@@ -24,10 +24,17 @@ _MAGIC: bytes = b"RL2|"  # format: crumb|reason|uptime_s|benign(0/1)|short_boots
 _rtc = machine.RTC()
 
 _crumb: str = "boot"
+# phase of the mqtt worker thread ("" = none): kept apart, otherwise the worker overwrites the
+# phase of the main thread several times a second. Stored as "<main>+<worker>" in the crumb field.
+_wcrumb: str = ""
 _diag: str = ""
 _benign: bool = False
 _short: int = 0  # SHORT_BOOTS of this boot, stored in every record
 _boot_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
+
+
+def _crumbs() -> str:
+    return _crumb + "+" + _wcrumb if _wcrumb else _crumb
 
 
 def _uptime_s() -> int:
@@ -79,7 +86,7 @@ def _cfg_int(key: str, default: int) -> int:
 
 def _write_rtc_memory(reason: str, benign: bool = False) -> None:
     try:
-        _rtc.memory(_encode(_crumb, reason, _uptime_s(), benign, _short, _diag))  # type: ignore[attr-defined]
+        _rtc.memory(_encode(_crumbs(), reason, _uptime_s(), benign, _short, _diag))  # type: ignore[attr-defined]
     except Exception:
         pass
 
@@ -128,6 +135,15 @@ def crumb(phase: str) -> None:
         _write_rtc_memory("")
 
 
+def wcrumb(phase: str) -> None:
+    """like crumb(), for the mqtt worker thread. Every change rewrites the rtc memory (a few
+    short-lived strings), so only call it where the phase really changes - not per idle loop."""
+    global _wcrumb
+    if phase != _wcrumb:
+        _wcrumb = phase
+        _write_rtc_memory("")
+
+
 def set_diag(diag: str) -> None:
     """last periodic health line (see main.diag): survives the reset, shows the state just before it"""
     global _diag
@@ -144,7 +160,7 @@ def failsafe_requested() -> bool:
 def reset(reason: str, benign: bool = False) -> None:
     """every intentional reset goes through here, so the next boot can report why.
     benign=True: a wanted restart (command, update, schedule) - must not count as a crash"""
-    logger.error(f"RESET: {reason} (phase {_crumb}, up {_uptime_s()}s)")
+    logger.error(f"RESET: {reason} (phase {_crumbs()}, up {_uptime_s()}s)")
     _write_rtc_memory(reason.replace("|", "/"), benign)
     time.sleep(0.2)  # type: ignore[attr-defined]  # let the log line get out (uart/udp)
     machine.reset()

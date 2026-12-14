@@ -116,7 +116,10 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     started_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
 
     if not wlan.isconnected():
-        resetlog.crumb("wifi_connect")
+        if is_owner():  # the mqtt worker reconnects: its own crumb, not the one of the main thread
+            resetlog.wcrumb("wifi_connect")
+        else:
+            resetlog.crumb("wifi_connect")
 
     # wifi_select_by_rssi (default false): try the configured SSIDs strongest first instead of
     # strictly in the order wifi1 > wifi2 > wifi3. SSIDs not seen in the scan come last, in config order.
