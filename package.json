@@ -24,6 +24,9 @@
     ["micropysensorbase/ina226.py", "micropysensorbase/ina226.py"],
 
     ["micropysensorbase/measurements.py", "micropysensorbase/measurements.py"],
+    ["micropysensorbase/meas_setup.py", "micropysensorbase/meas_setup.py"],
+    ["micropysensorbase/meas_ina226.py", "micropysensorbase/meas_ina226.py"],
+    ["micropysensorbase/meas_dht.py", "micropysensorbase/meas_dht.py"],
 
     ["micropysensorbase/sh1106.py", "micropysensorbase/sh1106.py"],
     ["micropysensorbase/ssd1306.py", "micropysensorbase/ssd1306.py"],
