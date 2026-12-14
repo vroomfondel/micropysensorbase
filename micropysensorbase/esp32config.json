@@ -157,6 +157,8 @@
     },
 
     "forcerestart_after_running_seconds": 86400,
+    "wifi_select_by_rssi": false,
+    "wifi_power_save": true,
     "udplog": {
         "enabled": false,
         "port": 5140,

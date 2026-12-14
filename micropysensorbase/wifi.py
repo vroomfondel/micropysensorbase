@@ -8,6 +8,14 @@ import ubinascii
 wlan = network.WLAN(network.STA_IF)
 wlan.active(True)
 
+# "wifi_power_save": false -> no modem sleep (more current, but on a weak link the
+# sleeping radio is a known source of stalls in the network stack)
+if "wifi_power_save" in config.data and not config.get_config_data_bool(config.data, "wifi_power_save"):
+    try:
+        wlan.config(pm=network.WLAN.PM_NONE)  # type: ignore[attr-defined]
+    except Exception as _pmex:
+        print(f"wifi: could not switch off power save: {_pmex}")
+
 wlan_scanlist: list[str] = ["wifi1", "wifi2", "wifi3"]
 
 from micropysensorbase import logging, time
@@ -95,9 +103,41 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     timeout_s: int = config.get_config_data_int(config.data, "wifi_connect_timeout_s") if "wifi_connect_timeout_s" in config.data else 600
     started_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
 
+    # wifi_select_by_rssi (default false): try the configured SSIDs strongest first instead of
+    # strictly in the order wifi1 > wifi2 > wifi3. SSIDs not seen in the scan come last, in config order.
+    by_rssi: bool = config.get_config_data_bool(config.data, "wifi_select_by_rssi") if "wifi_select_by_rssi" in config.data else False
+
     while not wlan.isconnected():
         attempted: bool = False
+
+        # one scan per round: best (rssi, bssid) per ssid; within an SSID the strongest BSSID is used
+        best: dict = {}
+        try:
+            for ssid_b, bssid_b, channel, RSSI, authmode, hidden in wlan.scan():
+                s_name: str = ssid_b.decode("utf-8", "replace")
+                if s_name not in best or best[s_name][0] < RSSI:
+                    best[s_name] = (RSSI, bssid_b, channel)
+        except Exception as scex:
+            logger.error(f"wifi scan failed: {scex}")
+        if watchdog:
+            watchdog.feed()
+
+        slots: list = []  # (slot, ssid, retries)
         for w in wlan_scanlist:
+            if w not in config.data:
+                continue
+            wd: dict = config.get_config_data_dict(config.data, w)
+            r: int = config.get_config_data_int(wd, "retries")
+            if r <= 0:
+                continue
+            slots.append((w, config.get_config_data_str(wd, "SSID"), r))
+        if by_rssi:
+            # stable sort: visible ones by rssi (strongest first), unseen keep config order behind them
+            slots.sort(key=lambda t: -best[t[1]][0] if t[1] in best else 1000)
+        logger.info("wifi candidates: " + ", ".join(
+            f"{t[0]}={t[1]}({best[t[1]][0] if t[1] in best else 'not seen'})" for t in slots))
+
+        for w, wanted_ssid, retries in slots:
             if wlan.isconnected():
                 break
 
@@ -105,30 +145,9 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
                 logger.error(f"no WIFI after {timeout_s}s, giving up")
                 return None
 
-            if w not in config.data:
-                continue
-
-            retries: int = config.get_config_data_int(config.get_config_data_dict(config.data, w), "retries")
-            if retries <= 0:
-                continue
             attempted = True
 
-            _bssid = None
-            _bestrssi = None
-            scaninfo = wlan.scan()
-            wanted_ssid: str = config.get_config_data_str(config.get_config_data_dict(config.data, w), "SSID")
-            for i in scaninfo:
-                ssid, bssid, channel, RSSI, authmode, hidden = i
-                if ssid.decode('utf-8') == wanted_ssid:
-                    if _bestrssi:
-                        if _bestrssi < RSSI:
-                            logger.info(f"BEST ONE SO FAR:: {ssid=} bssid={ubinascii.hexlify(bssid)} {channel=} {RSSI=} {authmode=} {hidden=}")
-                            _bestrssi = RSSI
-                            _bssid = bssid
-                    else:
-                        logger.info(f"INITIAL:: {ssid=} bssid={ubinascii.hexlify(bssid)} channel={channel} RSSI={RSSI} authmode={authmode} hidden={hidden}")
-                        _bestrssi = RSSI
-                        _bssid = bssid
+            _bssid = best[wanted_ssid][1] if wanted_ssid in best else None
 
             if _bssid is None:
                 logger.info(
