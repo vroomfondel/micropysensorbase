@@ -38,9 +38,12 @@ class MQTTClientSimple(umqtt.simple.MQTTClient):
     def wait_msg(self) -> int:
         assert self.sock is not None
 
+        global _last_rx_ms
         res = self.sock.read(1)
         # not setblocking(True): that clears the timeout and a stalled read blocks forever
         self.sock.settimeout(_sock_timeout_s)
+        if res:
+            _last_rx_ms = time.ticks_ms()  # type: ignore[attr-defined]
         if res is None:
             return None  # type: ignore
         if res == b"":
@@ -154,6 +157,12 @@ _outq_lock = _thread.allocate_lock()
 OUTQ_MAX: int = config.get_config_data_int(config.data, "mqtt_outq_max") if "mqtt_outq_max" in config.data else 8
 WORKER_PERIOD_MS: int = 200
 WORKER_STUCK_S: int = 120  # check_msgs resets the node if the worker did not loop for that long
+# pause after a failed connect: doubles from MIN to MAX, 0 = connect right away. Without it the
+# worker retried every WORKER_PERIOD_MS (dns lookup + log line each) while the broker refused.
+CONNECT_BACKOFF_MIN_MS: int = 2_000
+CONNECT_BACKOFF_MAX_MS: int = 30_000
+_connect_backoff_ms: int = 0
+_next_connect_ms: int = 0
 
 
 def _routed() -> bool:
@@ -225,7 +234,7 @@ _beat = _Beat()
 
 
 def _worker_step() -> None:
-    global _drop_requested, _worker_inflight
+    global _drop_requested, _worker_inflight, _connect_backoff_ms, _next_connect_ms
     if _drop_requested:
         _drop_requested = False
         drop_client()
@@ -239,14 +248,19 @@ def _worker_step() -> None:
         wifi.ensure_wifi_catch_reset(reset_if_wifi_fails=_worker_reset_on_fail, watchdog=_beat)  # type: ignore[arg-type]
         if not wifi.wlan.isconnected():
             return
+        _connect_backoff_ms = 0  # wifi is back: try the broker right away
     if _mqttclient is None:
+        if _connect_backoff_ms and time.ticks_diff(time.ticks_ms(), _next_connect_ms) < 0:  # type: ignore[attr-defined]
+            return
         try:
             ensure_mqtt_catch_reset(reset_if_mqtt_fails=_worker_reset_on_fail)
         except Exception as ex:
             logger.warning(f"mqtt worker: connect failed: {ex}")
-            return
         if _mqttclient is None:
+            _connect_backoff_ms = min(max(_connect_backoff_ms * 2, CONNECT_BACKOFF_MIN_MS), CONNECT_BACKOFF_MAX_MS)
+            _next_connect_ms = time.ticks_add(time.ticks_ms(), _connect_backoff_ms)  # type: ignore[attr-defined]
             return
+        _connect_backoff_ms = 0
     while _pending_subs and _mqttclient is not None:
         t: str = _pending_subs[0]
         try:
@@ -329,7 +343,11 @@ import socket
 boottime_gmt: float = time.mktime(time.gmtime())  # type: ignore[attr-defined]
 boottime_local_str = time.getisotime(boottime_gmt)
 
-_lastping: int = time.time()  # type: ignore[attr-defined]
+_lastping: int = time.time()  # type: ignore[attr-defined]  # last packet SENT to the broker (wall clock)
+# ticks_ms of the last byte received from the broker / of the last PINGREQ: a half-open connection
+# still accepts writes, so only incoming data proves that the broker is there (see ping_if_needed)
+_last_rx_ms: int = 0
+_last_pingreq_ms: int = 0
 
 _mqttclient: MQTTClientSimple | None = None
 _keepalive: int = 60
@@ -388,11 +406,11 @@ def pop_cmd_received() -> tuple[int, str, str | None] | None:
 
 
 def sub_cb(_topic: bytes, _msg: bytes, retained: bool|None = None) -> None:
-    global _lastping
-
     logger.debug(f"mqttwrap::sub_cb:called {_topic=} {_msg=} {retained=}")
 
-    _lastping = time.time()  # type: ignore
+    # not _lastping: the broker's keepalive only counts what WE send, so a received message
+    # must not postpone the next ping
+    received_at: int = time.time()  # type: ignore
 
     msg: str = _msg.decode("utf-8")
     topic = _topic.decode("utf-8")
@@ -413,7 +431,7 @@ def sub_cb(_topic: bytes, _msg: bytes, retained: bool|None = None) -> None:
 
         logger.info(f"received {cmd=} {arg=} {retained=}")
         if not retained:
-            _received_commands.append((_lastping, cmd, arg))
+            _received_commands.append((received_at, cmd, arg))
 
 
 def get_ip(host: str, port: int = 80) -> str:
@@ -444,7 +462,7 @@ def subscribe_topic(topic: str, handler: Callable[[str, str, bool], None]) -> No
 
 
 def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None=None) -> None:
-    global _mqttclient, _keepalive, _controlfeed, _lastping, lock
+    global _mqttclient, _keepalive, _controlfeed, _lastping, lock, _last_rx_ms, _last_pingreq_ms
 
     if _routed():
         return  # the worker thread connects
@@ -494,8 +512,8 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
 
             logger.debug(f"mqttwrap.py::ensure_mqtt_connect::before trying to connect to {_mqttclient.server=}:{_mqttclient.port=}")
 
-            addr = socket.getaddrinfo(_mqttclient.server, _mqttclient.port, 0, socket.SOCK_STREAM)[0][-1]
-            logger.debug(f"mqttwrap.py::ensure_mqtt_connect::before trying to connect to {addr=}")
+            # no getaddrinfo() here just for the log: umqtt's connect() resolves the name itself, and
+            # every lookup blocks without a timeout we could set
 
             logger.debug(f"mqttwrap.py::ensure_mqtt_connect::before trying to connect with {_mqttclient.user=} {_mqttclient.pswd=}")
             # never connect without a timeout: umqtt.simple does sock.settimeout(timeout), and None
@@ -511,6 +529,8 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
                 _mqttclient.connect(clean_session=True)
             logger.debug("mqttwrap.py::ensure_mqtt_connect::after call to .connect()")
             _mqttclient.sock.settimeout(_sock_timeout_s)  # type: ignore
+            _last_rx_ms = time.ticks_ms()  # type: ignore[attr-defined]  # CONNACK
+            _last_pingreq_ms = _last_rx_ms
 
             if watchdog:
                 watchdog.feed()
@@ -651,7 +671,7 @@ def check_msg(watchdog: machine.WDT|None = None) -> None:
 
 
 def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> None:
-    global _lastping, lock, _mqttclient
+    global _lastping, lock, _mqttclient, _last_pingreq_ms
     now: int = time.time()  # type: ignore[attr-defined]
     if _routed():
         return  # the worker thread pings
@@ -667,6 +687,7 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
 
         # assert _mqttclient is not None
         resetlog.crumb("mqtt_ping")
+        _last_pingreq_ms = time.ticks_ms()  # type: ignore[attr-defined]
         if reset_if_mqtt_fails:
             try:
                 _mqttclient.ping()  # type: ignore
@@ -688,8 +709,25 @@ def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) ->
 def ping_if_needed(threshhold: int = 10, reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> None:
     global _keepalive
     global _lastping
+    if _routed() or _mqttclient is None:
+        return  # the worker thread pings / nothing to ping
     now: int = time.time()  # type: ignore[attr-defined]
-    if now - _lastping > _keepalive - threshhold:
+    now_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
+    rx_age_ms: int = time.ticks_diff(now_ms, _last_rx_ms)  # type: ignore[attr-defined]
+    if rx_age_ms > _keepalive * 1500:
+        # the pings below went out, but nothing came back (no PINGRESP, PUBACK, message)
+        dead = OSError(f"nothing received from the broker for {rx_age_ms // 1000}s")
+        if reset_if_mqtt_fails:
+            _mqtt_failed("keepalive", dead)
+        else:
+            logger.warning(f"mqtt: {dead} - dropping the connection")
+            drop_client()
+        return
+    ping_ms: int = (_keepalive - threshhold) * 1000
+    # 1st: nothing sent for a while (broker keepalive). 2nd: nothing received for a while, also
+    # when we keep publishing with qos 0 - the PINGRESP is the proof of life checked above
+    if now - _lastping > _keepalive - threshhold or (
+            rx_age_ms > ping_ms and time.ticks_diff(now_ms, _last_pingreq_ms) > ping_ms):  # type: ignore[attr-defined]
         # acquires own lock
         ping(reset_if_mqtt_fails=reset_if_mqtt_fails, watchdog=watchdog)
 
