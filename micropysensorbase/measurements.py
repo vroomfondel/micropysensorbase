@@ -19,9 +19,9 @@ DISABLED_AUTO_SETUP: bool = False
 logger = logging.get_logger(__name__)
 logger.setLevel(logging.DEBUG)
 
-if __name__ in config.get_config_data_dict(config.data, "loglevel"):
+if "measurements" in config.get_config_data_dict(config.data, "loglevel"):
     melv: int|None = logging.get_log_level_by_name(
-        config.get_config_data_str(config.get_config_data_dict(config.data, "loglevel"), "mqttwrap"))
+        config.get_config_data_str(config.get_config_data_dict(config.data, "loglevel"), "measurements"))
     if melv is not None:
         logger.setLevel(melv)
 

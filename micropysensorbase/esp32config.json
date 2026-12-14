@@ -5,7 +5,7 @@
     "enable_lock": true,
     "measure_tele_period_s": 60,
     "chckmsgs_period_ms": 3000,
-    "measuretimer_period_ms": 10000,
+    "measuretimer_period_ms": 30000,
     "loglevel": {
       "main": "INFO",
       "mqttwrap": "INFO",
