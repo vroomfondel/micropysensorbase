@@ -129,6 +129,171 @@ def _release_lock() -> None:
     _lock_owner = None
     lock.release()
 
+
+# --- MQTT worker thread (start_thread) ---------------------------------------------------------
+# Before: every socket call ran in a scheduled timer callback, so one blocking read/connect froze
+# the whole scheduler - WebREPL (its accept runs as a scheduled callback), watchdog feed,
+# measurements. Now ONE worker thread owns the socket: connect, publish, check_msg, ping. While
+# it blocks in a socket call the GIL is released, so the main thread / scheduler keeps running.
+# Calls from any other thread are routed: publish_one() queues, the socket functions are no-ops.
+# Before start_thread() (boot, bootcontrol) everything works synchronously as before.
+_thread_mode: bool = False
+_worker_ident: int = -1
+_worker_reset_on_fail: bool = True
+_worker_beat_ms: int = 0
+_worker_inflight: bool = False
+_drop_requested: bool = False
+_pending_subs: list[str] = []
+_outq: list[tuple[str, str, int, bool]] = []
+_outq_lock = _thread.allocate_lock()
+OUTQ_MAX: int = 30  # oldest dropped beyond that (measurements while offline)
+WORKER_PERIOD_MS: int = 200
+WORKER_STUCK_S: int = 120  # check_msgs resets the node if the worker did not loop for that long
+
+
+def _routed() -> bool:
+    """True: called outside the worker while the worker owns the socket"""
+    return _thread_mode and _thread.get_ident() != _worker_ident
+
+
+def _enqueue(topic: str, msg: str, qos: int, retain: bool) -> bool:
+    _outq_lock.acquire()
+    try:
+        _outq.append((topic, msg, qos, retain))
+        while len(_outq) > OUTQ_MAX:
+            dropped = _outq.pop(0)
+            logger.warning(f"mqtt queue full - dropped {dropped[0]}")
+    finally:
+        _outq_lock.release()
+    return True
+
+
+def _dequeue() -> tuple[str, str, int, bool] | None:
+    _outq_lock.acquire()
+    try:
+        return _outq.pop(0) if _outq else None
+    finally:
+        _outq_lock.release()
+
+
+def _requeue_front(item: tuple[str, str, int, bool]) -> None:
+    _outq_lock.acquire()
+    try:
+        _outq.insert(0, item)
+    finally:
+        _outq_lock.release()
+
+
+def flush(timeout_ms: int = 10_000) -> bool:
+    """wait until the worker handed every queued message to the socket (True) or timeout (False).
+    Use before an intentional reset, otherwise the queued messages are lost."""
+    if not _thread_mode:
+        return True
+    start: int = time.ticks_ms()  # type: ignore[attr-defined]
+    while _outq or _worker_inflight:
+        if time.ticks_diff(time.ticks_ms(), start) > timeout_ms:  # type: ignore[attr-defined]
+            return False
+        time.sleep_ms(50)  # type: ignore[attr-defined]  # releases the GIL - the worker runs
+    return True
+
+
+def worker_stuck() -> bool:
+    return _thread_mode and time.ticks_diff(time.ticks_ms(), _worker_beat_ms) > WORKER_STUCK_S * 1000  # type: ignore[attr-defined]
+
+
+def _worker_fail(where: str, ex: BaseException) -> None:
+    if _worker_reset_on_fail:
+        _mqtt_failed(where, ex)  # drop + failure budget (resets only after mqtt_fail_reset_after_s)
+    else:
+        logger.warning(f"mqtt worker: {where} failed: {ex}")
+        drop_client()
+
+
+def _worker_step() -> None:
+    global _drop_requested, _worker_inflight
+    if _drop_requested:
+        _drop_requested = False
+        drop_client()
+    if config.DISABLE_INET or not wifi.wlan.isconnected():
+        return
+    if _mqttclient is None:
+        try:
+            ensure_mqtt_catch_reset(reset_if_mqtt_fails=_worker_reset_on_fail)
+        except Exception as ex:
+            logger.warning(f"mqtt worker: connect failed: {ex}")
+            return
+        if _mqttclient is None:
+            return
+    while _pending_subs and _mqttclient is not None:
+        t: str = _pending_subs[0]
+        try:
+            _mqttclient.subscribe(topic=t)  # type: ignore
+            _pending_subs.pop(0)
+        except Exception as ex:
+            _worker_fail("subscribe", ex)
+            return
+    while _mqttclient is not None:
+        item = _dequeue()
+        if item is None:
+            break
+        _worker_inflight = True
+        try:
+            ok: bool = publish_one(item[0], item[1], qos=item[2], retain=item[3],
+                                   reset_if_mqtt_fails=_worker_reset_on_fail)
+        except Exception as ex:
+            ok = False
+            _worker_fail("publish", ex)
+        finally:
+            _worker_inflight = False
+        if not ok:
+            _requeue_front(item)  # connection gone: send it after the reconnect
+            return
+    if _mqttclient is not None:
+        try:
+            check_msg()
+            ping_if_needed(threshhold=10, reset_if_mqtt_fails=_worker_reset_on_fail)
+        except Exception as ex:
+            _worker_fail("check_msg", ex)
+
+
+def _worker_main() -> None:
+    global _worker_ident, _worker_beat_ms
+    _worker_ident = _thread.get_ident()  # first: before this, our own calls would be routed
+    logger.info("mqtt worker thread running")
+    while True:
+        _worker_beat_ms = time.ticks_ms()  # type: ignore[attr-defined]
+        try:
+            _worker_step()
+        except Exception as ex:
+            _out = io.StringIO()
+            sys.print_exception(ex, _out)
+            logger.error(f"mqtt worker: {_out.getvalue()}")
+            drop_client()
+        time.sleep_ms(WORKER_PERIOD_MS)  # type: ignore[attr-defined]
+
+
+def start_thread(reset_if_mqtt_fails: bool = True) -> bool:
+    """hand the socket to a worker thread (config mqtt_thread, default true). reset_if_mqtt_fails
+    False (safe mode): failures only drop the connection, never reset."""
+    global _thread_mode, _worker_reset_on_fail, _worker_beat_ms
+    if _thread_mode:
+        return True
+    if "mqtt_thread" in config.data and not config.get_config_data_bool(config.data, "mqtt_thread"):
+        logger.info("mqtt_thread disabled - socket stays in the timer callbacks")
+        return False
+    _worker_reset_on_fail = reset_if_mqtt_fails
+    _worker_beat_ms = time.ticks_ms()  # type: ignore[attr-defined]
+    try:
+        stack: int = config.get_config_data_int(config.data, "mqtt_thread_stack") \
+            if "mqtt_thread_stack" in config.data else 8192
+        _thread.stack_size(stack)  # type: ignore[attr-defined]
+        _thread.start_new_thread(_worker_main, ())
+    except Exception as ex:
+        logger.error(f"could not start the mqtt worker thread, staying synchronous: {ex}")
+        return False
+    _thread_mode = True
+    return True
+
 TELE_PERIOD: int = 60
 
 last_status_gmt: float | None = None
@@ -234,6 +399,9 @@ def subscribe_topic(topic: str, handler: Callable[[str, str, bool], None]) -> No
     Subscribes right away if connected - an error there only drops the client, the
     next ensure_mqtt_connect() subscribes again."""
     _handlers[topic] = handler
+    if _routed():
+        _pending_subs.append(topic)
+        return
     if _mqttclient is not None and _acquire_lock("subscribe_topic"):
         try:
             _mqttclient.subscribe(topic=topic)  # type: ignore
@@ -247,6 +415,8 @@ def subscribe_topic(topic: str, handler: Callable[[str, str, bool], None]) -> No
 def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None=None) -> None:
     global _mqttclient, _keepalive, _controlfeed, _lastping, lock
 
+    if _routed():
+        return  # the worker thread connects
     logger.debug(f"mqttwrap.py::ensure_mqtt_connect::called {watchdog=} {timeout_s=}")
 
     if watchdog:
@@ -342,7 +512,10 @@ def ensure_mqtt_connect(watchdog: machine.WDT|None = None, timeout_s: float|None
 
 def drop_client() -> None:
     """close the socket; the next ensure_mqtt_connect() builds a new client"""
-    global _mqttclient
+    global _mqttclient, _drop_requested
+    if _routed():
+        _drop_requested = True  # the worker owns the socket and closes it
+        return
     try:
         if _mqttclient is not None and _mqttclient.sock is not None:
             _mqttclient.sock.close()
@@ -352,6 +525,8 @@ def drop_client() -> None:
 
 
 def ensure_mqtt_catch_reset(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None, mqtt_connect_timeout_s: float|None = None) -> None:
+    if _routed():
+        return  # the worker thread connects
     try:
         ensure_mqtt_connect(watchdog=watchdog, timeout_s=mqtt_connect_timeout_s)
         resetlog.crumb("mqtt_idle")
@@ -376,8 +551,12 @@ def value_to_mqtt_string(
 
 
 def publish_one(topic: str, msg: str, qos: int = 1, retain: bool = True, reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> bool:
-    """True if the publish was handed to the socket (False: not connected / lock busy / failed)"""
+    """True if the publish was handed to the socket (False: not connected / lock busy / failed).
+    With the worker thread running: queued, True (see flush())."""
     global _lastping, _mqttclient, lock
+
+    if _routed():
+        return _enqueue(topic, msg, min(qos, _qos_max), retain)
 
     qos = min(qos, _qos_max)
     logger.debug(f"publish_one {topic=} {len(msg)=} {qos=}")
@@ -419,6 +598,8 @@ def check_msg(watchdog: machine.WDT|None = None) -> None:
     global _mqttclient
     if watchdog:
         watchdog.feed()
+    if _routed():
+        return  # the worker thread reads
 
     if _mqttclient is None:
         return
@@ -441,6 +622,8 @@ def check_msg(watchdog: machine.WDT|None = None) -> None:
 def ping(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = None) -> None:
     global _lastping, lock, _mqttclient
     now: int = time.time()  # type: ignore[attr-defined]
+    if _routed():
+        return  # the worker thread pings
     logger.debug("mqttwrap::ping()::trying to get lock...")
     if _mqttclient is None:
         return
@@ -545,6 +728,9 @@ def check_msgs(reset_if_mqtt_fails: bool = True, watchdog: machine.WDT|None = No
 
     if watchdog:
         watchdog.feed()
+
+    if reset_if_mqtt_fails and worker_stuck():
+        resetlog.reset(f"mqtt worker thread stuck > {WORKER_STUCK_S}s")
 
     now: float = time.mktime(time.gmtime())  # type: ignore[attr-defined]
     ll: float = -1

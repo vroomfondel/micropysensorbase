@@ -179,6 +179,8 @@ def command(cmd: str) -> None:
         except Exception as ex:
             logger.error(f"command {cmd}: publish failed: {ex}")
             ok = False
+    if ok:
+        ok = mqttwrap.flush(10_000)  # queued only, with the worker thread
     if not ok:
         logger.error(f"command {cmd}: could not publish the bootcontrol message - not rebooting")
         return

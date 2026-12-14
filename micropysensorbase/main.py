@@ -131,6 +131,7 @@ def reboot_trigger(_: object=None) -> None:
             qos=1,
             reset_if_mqtt_fails=True
         )
+        mqttwrap.flush(5_000)
     resetlog.reset("scheduled restart (forcerestart_after_running_seconds)")
 
 
@@ -299,6 +300,9 @@ def setup(with_measurements: bool = True) -> None:
         lock = _thread.allocate_lock()
 
     logger.debug("main::setup()")
+
+    # from here on a worker thread owns the mqtt socket (see mqttwrap.start_thread)
+    mqttwrap.start_thread(reset_if_mqtt_fails=True)
 
     check_msgs()
 
@@ -499,6 +503,7 @@ def setup_safe(source: str) -> None:
     # bootcontrol message stayed until the 3 h forced restart otherwise
     _safe_failsafe_s = config.get_config_data_int(config.data, "failsafe_duration_s") \
         if "failsafe_duration_s" in config.data else 1800
+    mqttwrap.start_thread(reset_if_mqtt_fails=False)
     msgtimer.init(period=SAFE_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=safe_callback)
     start_force_restart_timers()
     # the failsafe-over reset above runs in safe_job, i.e. only while the scheduler works. Safe mode
