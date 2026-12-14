@@ -138,8 +138,9 @@ _last_diag_ms: int = 0
 
 
 def diag() -> None:
-    """health line every 5 s: to the log (udp) and into the RTC memory, so that the
-    lastreset feed shows the state shortly before a crash even if udp died first"""
+    """health line every 5 s: always into the RTC memory (so the lastreset feed shows the
+    state shortly before a crash) and to the log - which includes the udp log if enabled
+    (udp=- in the line when it is not)"""
     global _last_diag_ms
     now: int = time.ticks_ms()  # type: ignore[attr-defined]
     if time.ticks_diff(now, _last_diag_ms) < 5000:  # type: ignore[attr-defined]

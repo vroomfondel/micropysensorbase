@@ -77,7 +77,7 @@ def _cfg_int(key: str, default: int) -> int:
     return default
 
 
-def _write(reason: str, benign: bool = False) -> None:
+def _write_rtc_memory(reason: str, benign: bool = False) -> None:
     try:
         _rtc.memory(_encode(_crumb, reason, _uptime_s(), benign, _short, _diag))  # type: ignore[attr-defined]
     except Exception:
@@ -117,7 +117,7 @@ LAST["reset_cause"] = reset_cause_name()
 SHORT_BOOTS: int = _next_short_boots(LAST, _cfg_int("crashloop_min_uptime_s", 120))
 _short = SHORT_BOOTS
 LAST["short_boots"] = SHORT_BOOTS
-_write("")
+_write_rtc_memory("")
 
 
 def crumb(phase: str) -> None:
@@ -125,14 +125,14 @@ def crumb(phase: str) -> None:
     global _crumb
     if phase != _crumb:
         _crumb = phase
-        _write("")
+        _write_rtc_memory("")
 
 
 def set_diag(diag: str) -> None:
     """last periodic health line (see main.diag): survives the reset, shows the state just before it"""
     global _diag
     _diag = diag.replace("|", "/")[:150]
-    _write("")
+    _write_rtc_memory("")
 
 
 def failsafe_requested() -> bool:
@@ -145,7 +145,7 @@ def reset(reason: str, benign: bool = False) -> None:
     """every intentional reset goes through here, so the next boot can report why.
     benign=True: a wanted restart (command, update, schedule) - must not count as a crash"""
     logger.error(f"RESET: {reason} (phase {_crumb}, up {_uptime_s()}s)")
-    _write(reason.replace("|", "/"), benign)
+    _write_rtc_memory(reason.replace("|", "/"), benign)
     time.sleep(0.2)  # type: ignore[attr-defined]  # let the log line get out (uart/udp)
     machine.reset()
 
