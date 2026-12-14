@@ -157,6 +157,7 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
 
                 if wlan.isconnected():
                     ret = wlan.ifconfig()
+                    update_udplog()  # new wifi = new network = other receiver address
                     logger.info(f'network config: wlan.ifconfig()={ret}')  # (ip, subnet, gateway, dns)
                     logger.info(f"WIFI-Strength: wlan.status('rssi')={wlan.status('rssi')}")
                     # wlan.status()
@@ -185,6 +186,31 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     # nicht ret: verbindet sich der ESP32 von selbst neu (auto-reconnect), endet die Schleife
     # über "if wlan.isconnected(): break", ohne dass ret gesetzt wurde -> falsches "WIFI FAILED" + Reset
     return wlan.ifconfig() if wlan.isconnected() else None
+
+def update_udplog() -> None:
+    """point the udp log at the receiver for the wifi we are in right now.
+
+    "udplog": {"enabled": true, "port": 5140, "hosts": {"<SSID>": "<ip>", ...}, "host": "<fallback ip>"}
+    - each wifi is a different network, so the receiver has a different address in each"""
+    if "udplog" not in config.data:
+        return
+    try:
+        ul: dict = config.get_config_data_dict(config.data, "udplog")
+        if not config.get_config_data_bool(ul, "enabled"):
+            return
+        ssid: str = wlan.config("ssid")
+        hosts: dict = ul["hosts"] if "hosts" in ul else {}
+        host: str | None = hosts[ssid] if ssid in hosts else (ul["host"] if "host" in ul else None)
+        if not host:
+            logger.warning(f"udplog: no host for wifi {ssid}")
+            return
+        port: int = config.get_config_data_int(ul, "port")
+        prefix: str = (config.data["hostname"] if "hostname" in config.data else mac_no_colon) + " "  # type: ignore
+        logging.set_udp_target(host, port, prefix)
+        logger.info(f"udplog -> {host}:{port} (wifi {ssid})")
+    except Exception as ex:
+        logger.error(f"udplog setup failed: {ex}")
+
 
 def ensure_wifi_catch_reset(reset_if_wifi_fails: bool = True, watchdog: machine.WDT|None = None) -> tuple:
     try:

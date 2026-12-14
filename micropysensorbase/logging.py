@@ -90,6 +90,66 @@ class StreamHandler(Handler):
             self.stream.write(self.format(record) + self.terminator)
 
 
+class UDPHandler(Handler):
+    """Fire-and-forget copy of every log line to host:port via UDP (e.g. nc -ul 5140).
+
+    Never blocks and never raises: a node without network just loses the lines.
+    Unlike a WebREPL session it does not change the timing of the node."""
+
+    def __init__(self, host: str, port: int, prefix: str = "") -> None:
+        super().__init__()
+        import socket
+        self.addr = socket.getaddrinfo(host, port)[0][-1]
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.prefix: str = prefix
+        self.sent: int = 0
+        self.fails: int = 0
+        self.last_err: str = ""
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def emit(self, record: LogRecord) -> None:
+        if record.levelno >= self.level:
+            try:
+                self.sock.sendto((self.prefix + self.format(record)).encode(), self.addr)
+                self.sent += 1
+            except Exception as ex:
+                self.fails += 1
+                self.last_err = str(ex)
+
+
+def udp_stats() -> str:
+    """'sent/failed/last error' of the udp log, '-' if there is none"""
+    for h in get_logger().handlers:
+        if isinstance(h, UDPHandler):
+            return f"{h.sent}/{h.fails}/{h.last_err}"
+    return "-"
+
+
+def set_udp_target(host: str, port: int, prefix: str = "") -> None:
+    """send all log output additionally to host:port; called again (e.g. after a
+    wifi change) it only moves the existing handler to the new target"""
+    import socket
+    root = get_logger()
+    for h in root.handlers:
+        if isinstance(h, UDPHandler):
+            h.addr = socket.getaddrinfo(host, port)[0][-1]
+            h.prefix = prefix
+            return
+    h = UDPHandler(host, port, prefix)
+    # same format as the console handler
+    if root.handlers and root.handlers[0].formatter is not None:
+        h.set_formatter(root.handlers[0].formatter)
+    else:
+        h.set_formatter(Formatter())
+    root.add_handler(h)
+
+
 class FileHandler(StreamHandler):
     def __init__(self, filename: StrPath, mode: str="a", encoding: str="UTF-8"):
         super().__init__(stream=io.open(filename, mode=mode, encoding=encoding))

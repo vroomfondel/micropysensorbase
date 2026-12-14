@@ -60,6 +60,9 @@ if not config.DISABLE_INET:
     wifi.ensure_wifi_catch_reset()
     wifi.start_web_repl()
 
+    # optional copy of the whole log via UDP, receiver address per wifi (see wifi.update_udplog)
+    wifi.update_udplog()
+
     try:
         import ntptime
 

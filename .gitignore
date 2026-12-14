@@ -173,3 +173,4 @@ cython_debug/
 # deploy_webrepl.sh: mpy-cross per firmware version, per-version build output
 /.mpy-cross-*/
 /.build/
+/logs/

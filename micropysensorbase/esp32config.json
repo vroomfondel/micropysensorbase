@@ -157,6 +157,13 @@
     },
 
     "forcerestart_after_running_seconds": 86400,
+    "udplog": {
+        "enabled": false,
+        "port": 5140,
+        "hosts": {
+            "<SSID>": "<LOGHOST-IP>"
+        }
+    },
     "wifi_connect_timeout_s": 600,
 
     "aabbccddeeff55": {
