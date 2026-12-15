@@ -106,7 +106,7 @@ else:
 msgtimer: Timer = Timer(0)
 measuretimer: Timer = Timer(1)
 reboottimer: Timer = Timer(2)
-reboothardtimer: Timer = Timer(3)
+rebootfallbacktimer: Timer = Timer(3)
 # esp32: four hardware-timers available
 
 lock: _thread.LockType | config.DummyLock = config.DummyLock(name="main", loglevel=logging.INFO)
@@ -117,7 +117,16 @@ def reboot_callback(_: object=None) -> None:
 
 
 def reboot_hard_callback(_: object=None) -> None:
+    """for a hard timer: runs in the interrupt, must not allocate memory"""
     machine.reset()
+
+
+def reboot_soft_callback(_: object=None) -> None:
+    """for a soft timer: like reboot_hard_callback, but can also report the reason"""
+    try:
+        resetlog.reset("scheduled restart fallback")
+    finally:
+        machine.reset()
 
 
 def reboot_trigger(_: object=None) -> None:
@@ -373,16 +382,24 @@ def start_force_restart_timers() -> None:
             mode=machine.Timer.ONE_SHOT,
             callback=reboot_callback,
         )
-        # Rückfall, falls der geplante reboot_trigger nie drankommt (Scheduler durch eine hängende geplante Funktion blockiert)
+        # Rückfall, falls reboot_trigger nicht bis zum Reset kommt. Als Hard-Timer greift er auch bei
+        # blockiertem Scheduler. Kann das Board das nicht (esp32: bis 1.24 TypeError, ab 1.28 ValueError),
+        # dann als Soft-Timer: hilft bei Exception/voller Schedule-Queue, den Rest fängt der Watchdog ab.
+        fallback_ms: int = (config.get_config_data_int(config.data, "forcerestart_after_running_seconds") + 300) * 1_000
         try:
-            reboothardtimer.init(
-                period=(config.get_config_data_int(config.data, "forcerestart_after_running_seconds") + 300) * 1_000,
+            rebootfallbacktimer.init(
+                period=fallback_ms,
                 mode=machine.Timer.ONE_SHOT,
                 callback=reboot_hard_callback,
                 hard=True,  # type: ignore[call-arg]
             )
-        except TypeError as ex:
-            logger.error(f"hard reboot timer not available: {ex}")
+        except (TypeError, ValueError) as ex:
+            logger.info(f"no hard timer ({ex}), using a soft timer as reboot fallback")
+            rebootfallbacktimer.init(
+                period=fallback_ms,
+                mode=machine.Timer.ONE_SHOT,
+                callback=reboot_soft_callback,
+            )
 
     # tim2 = Timer(-1)
     # tim2.init(period=30000, mode=Timer.PERIODIC, callback=lambda t: mqttclient.ping())
@@ -441,8 +458,8 @@ _safe_busy: bool = False
 
 
 def safe_job(_: object = None) -> None:
-    """light periodic job of safe mode: control messages + status about once a minute. No watchdog,
-    no resets on failures (only the failsafe-over reset and the forced-restart timers)."""
+    """light periodic job of safe mode: control messages + status about once a minute. No
+    resets on failures (only the failsafe-over reset, the safe mode watchdog and the forced restart)."""
     global _safe_busy, _safe_last_status_ms
     if _safe_busy:
         return
@@ -496,34 +513,29 @@ def safe_callback(_: object = None) -> None:
 
 
 def setup_safe(source: str) -> None:
-    """minimal mode: WiFi + WebREPL (from boot.py) + safe_job; NO watchdog, no measurements"""
+    """minimal mode: WiFi + WebREPL (from boot.py) + safe_job; no 30 s watchdog, no measurements"""
     global _safe_started_ms, _safe_failsafe_s
-    logger.warning(f"SAFE MODE ({source}): no watchdog, no measurements")
+    logger.warning(f"SAFE MODE ({source}): no measurements")
     _safe_started_ms = time.ticks_ms()  # type: ignore[attr-defined]
     # every safe mode is limited, not only the crash-loop failsafe: a safe mode from a retained
     # bootcontrol message stayed until the 3 h forced restart otherwise
     _safe_failsafe_s = config.get_config_data_int(config.data, "failsafe_duration_s") \
         if "failsafe_duration_s" in config.data else 600
-    mqttwrap.start_thread(reset_if_mqtt_fails=False)
-    msgtimer.init(period=SAFE_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=safe_callback)
-    start_force_restart_timers()
-    # the failsafe-over reset above runs in safe_job, i.e. only while the scheduler works. Safe mode
-    # has no watchdog, so a hang there (e.g. a blocking socket call) lasted until the forced-restart
-    # hard timer. A hard timer of its own (runs in the ISR, needs no scheduler) bounds that.
-    # Overrides the forced-restart hard timer started above - it fires much earlier anyway.
+    # the failsafe-over reset runs in safe_job, i.e. only while the scheduler works. A watchdog that is
+    # NEVER fed bounds a hang there (e.g. a blocking socket call): it resets in hardware after
+    # safe_hard_s, whatever the scheduler does. Started first, so it also covers the lines below.
+    # Do not assign it to WATCHDOG: that one gets fed.
     safe_hard_s: int = config.get_config_data_int(config.data, "safe_hard_reset_s") \
         if "safe_hard_reset_s" in config.data else _safe_failsafe_s + 600
     if safe_hard_s > 0:
         try:
-            reboothardtimer.init(
-                period=safe_hard_s * 1_000,
-                mode=machine.Timer.ONE_SHOT,
-                callback=reboot_hard_callback,
-                hard=True,  # type: ignore[call-arg]
-            )
-            logger.warning(f"SAFE MODE: leaving after {_safe_failsafe_s}s, hard reset after {safe_hard_s}s")
-        except TypeError as ex:
-            logger.error(f"safe mode hard reset timer not available: {ex}")
+            WDT(timeout=safe_hard_s * 1_000)
+            logger.warning(f"SAFE MODE: leaving after {_safe_failsafe_s}s, watchdog reset after {safe_hard_s}s")
+        except Exception as ex:
+            logger.error(f"safe mode watchdog not available: {ex}")
+    mqttwrap.start_thread(reset_if_mqtt_fails=False)
+    msgtimer.init(period=SAFE_PERIOD_MS, mode=machine.Timer.PERIODIC, callback=safe_callback)
+    start_force_restart_timers()
 
 
 def apply_bootcontrol() -> tuple[str, str]:

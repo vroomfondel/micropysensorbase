@@ -192,7 +192,7 @@ A node that keeps crashing right after boot switches to safe mode by itself (`re
   `crashloop_max_short_boots: 0` turns the detection off.
 * Every safe mode is limited to `failsafe_duration_s` (default 600 s). After that the node makes a benign reset
   ("failsafe over, trying normal mode"), which sets the counter back to 0, and tries normal mode again. If the
-  scheduler hangs, a hardware timer resets the node after `safe_hard_reset_s` (default `failsafe_duration_s`
+  scheduler hangs, the hardware watchdog resets the node after `safe_hard_reset_s` (default `failsafe_duration_s`
   + 600 s).
 * Resets from a retry budget (e.g. `mqtt failing for 325s ...`) only happen after several minutes of uptime,
   so they can never trigger safe mode.
