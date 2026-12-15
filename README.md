@@ -69,7 +69,8 @@ to support additional sensors and use-cases.
   - Hardware watchdog, a daily scheduled restart and retry budgets instead of immediate resets; every reset
     reports its reason and the last program phase on the next boot (`lastreset` topic).
   - Boot modes (`normal`, `nomeasure`, `safe`, `update`) can be set remotely through a retained MQTT message;
-    a node that keeps crashing shortly after boot falls back to safe mode on its own.
+    a node that keeps crashing shortly after boot falls back to safe mode on its own, see
+    [Automatic safe mode](#automatic-safe-mode-crash-loop-failsafe).
   - Example Node‑RED flows include basic normalization and can be extended for fault detection.
   - Power draw of pumps can be correlated using separate smart plugs (e.g., Tasmota) to verify actuation events.
 
@@ -172,6 +173,31 @@ Re-run it after every change to the fleet config.
 * `deploy_webrepl.sh` - compile and upload single modules or everything to a running node
 * `scripts/udplog_receiver.py` - receive the optional UDP copy of the log (config section `udplog`,
   off by default)
+
+#### Automatic safe mode (crash-loop failsafe)
+
+A node that keeps crashing right after boot switches to safe mode by itself (`resetlog.py`, `bootcontrol.py`).
+
+* A reboot counts as a **short boot** if the previous run
+  * lasted less than `crashloop_min_uptime_s` (default 120 s),
+  * did not end in a *benign* reset, and
+  * left a record in RTC memory. Power-on and power loss clear the record, so the counter starts at 0.
+
+  Otherwise the counter goes back to 0, so a single run longer than 120 s resets it. Benign resets never count:
+  the boot-mode commands (`safe`, `nomeasure`, `normal`, `update`), updates and the end of safe mode. The daily
+  scheduled restart and the `reboot` command are not benign, but they only count if they come within 120 s of
+  boot.
+* Once the counter reaches `crashloop_max_short_boots` (default 3), the node boots into safe mode with
+  `bootcontrol/state` source `crashloop`. A retained `bootcontrol` message (`safe` or `normal`) always wins.
+  `crashloop_max_short_boots: 0` turns the detection off.
+* Every safe mode is limited to `failsafe_duration_s` (default 600 s). After that the node makes a benign reset
+  ("failsafe over, trying normal mode"), which sets the counter back to 0, and tries normal mode again. If the
+  scheduler hangs, a hardware timer resets the node after `safe_hard_reset_s` (default `failsafe_duration_s`
+  + 600 s).
+* Resets from a retry budget (e.g. `mqtt failing for 325s ...`) only happen after several minutes of uptime,
+  so they can never trigger safe mode.
+* Every reset reports its reason, `benign` flag, `short_boots` counter and last program phase on the next boot
+  (retained `lastreset` topic).
 
 ### Executing program
 
