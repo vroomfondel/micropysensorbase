@@ -170,6 +170,8 @@ Re-run it after every change to the fleet config.
 
 * `scripts/bootcontrol.sh mynode show|safe|nomeasure|update|normal|send <word> [<arg>]` - set the boot mode of a node
   through a retained MQTT message, or send a command (`reboot`, `switchap`, `rescanwifi`) to the running node
+* `scripts/wificmd.sh mynode rescan [best|<dB>]` / `switch <target>` - send `rescanwifi` or `switchap` to the
+  running node and show its answer from `wififeed`
 * `deploy_webrepl.sh` - compile and upload single modules or everything to a running node
 * `scripts/udplog_receiver.py` - receive the optional UDP copy of the log (config section `udplog`,
   off by default)
