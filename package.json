@@ -8,6 +8,7 @@
 
     ["micropysensorbase/config.py", "micropysensorbase/config.py"],
     ["micropysensorbase/wifi.py", "micropysensorbase/wifi.py"],
+    ["micropysensorbase/wifiselect.py", "micropysensorbase/wifiselect.py"],
 
     ["micropysensorbase/logging.py", "micropysensorbase/logging.py"],
     ["micropysensorbase/resetlog.py", "micropysensorbase/resetlog.py"],
