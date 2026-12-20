@@ -48,6 +48,7 @@
         "lastresetfeed": "esp32/{clientid}/lastreset",
         "controlfeed": "esp32/{clientid}/control",
         "bootcontrolfeed": "esp32/{clientid}/bootcontrol",
+        "wififeed": "esp32/{clientid}/wifi",
 
         "loggingfeed": "esp32/{clientid}/logging",
 
@@ -176,6 +177,11 @@
         }
     },
     "wifi_connect_timeout_s": 600,
+    "wifi_roam_min_gain_db": 8,
+    "wifi_switch_timeout_s": 20,
+    "wifi_action_min_interval_s": 60,
+    "wifi_rescan_period_s": 0,
+    "wifi_rescan_below_rssi": -75,
 
     "aabbccddeeff55": {
         "hostname": "somehostname"

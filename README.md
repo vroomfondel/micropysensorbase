@@ -174,6 +174,46 @@ Re-run it after every change to the fleet config.
 * `scripts/udplog_receiver.py` - receive the optional UDP copy of the log (config section `udplog`,
   off by default)
 
+#### Changing the wifi of a running node (`rescanwifi`, `switchap`)
+
+A node only chooses its wifi while it is disconnected, so after a short outage of `wifi1` it can stay on
+`wifi2` until the next reboot. Two commands on the `controlfeed` (`scripts/bootcontrol.sh mynode send <command>`)
+fix that without a reboot. The mqtt worker thread executes them (without the worker, the command handler does).
+
+* `rescanwifi` - scan once and switch only if it is better: a slot with higher priority is visible (or, with
+  `wifi_select_by_rssi`, a stronger one), or the current SSID is visible at another access point that is at least
+  `wifi_roam_min_gain_db` stronger than the current link. Only slots with `retries > 0` count. Otherwise nothing
+  happens, so it is safe to send repeatedly.
+  Optional argument: `rescanwifi <dB>` uses that minimum gain for this one call instead of
+  `wifi_roam_min_gain_db`, `rescanwifi best` switches to any stronger access point (1 dB).
+* `switchap <target>` - forced switch, even to a weaker or lower-priority network. `<target>` is a slot name
+  (`wifi1`), an SSID of a configured slot, or a BSSID (12 hex digits, colons optional) whose SSID belongs to a
+  configured slot. Not persistent: the next disconnect or reboot uses the normal rules.
+
+Both only disconnect if the target is in the scan. If it does not connect within `wifi_switch_timeout_s`, the node
+disconnects and the normal wifi loop takes over (no reset). At most one action per `wifi_action_min_interval_s`;
+earlier commands are dropped. After the action (and the mqtt reconnect) the node publishes one non-retained JSON
+message on `mosquitto.wififeed` (optional, default `esp32/{clientid}/wifi`):
+
+```json
+{"action": "rescan", "arg": null, "switched": true, "reason": "higher slot visible",
+ "from": {"slot": "wifi2", "ssid": "fallbacknet", "rssi": -89},
+ "to": {"slot": "wifi1", "ssid": "mainnet", "bssid": "aabbccddeeff", "rssi": -64},
+ "candidates": [["wifi1", "mainnet", -64], ["wifi2", "fallbacknet", -88]]}
+```
+
+Config keys (all integers, top level of the config):
+
+| key                          | default | meaning                                                                      |
+|------------------------------|---------|------------------------------------------------------------------------------|
+| `wifi_roam_min_gain_db`      | 8       | `rescanwifi`: minimum gain for a switch to another BSSID of the same SSID    |
+| `wifi_switch_timeout_s`      | 20      | wait for the new connection before falling back to the normal wifi loop      |
+| `wifi_action_min_interval_s` | 60      | minimum time between two actions                                             |
+| `wifi_rescan_period_s`       | 0       | periodic `rescanwifi` (0 = off, 3600 recommended for outdoor nodes)          |
+| `wifi_rescan_below_rssi`     | -75     | periodic rescan runs only in a fallback slot or when the link RSSI is lower  |
+
+The periodic rescan needs the mqtt worker thread (`mqtt_thread`, default on).
+
 #### Automatic safe mode (crash-loop failsafe)
 
 A node that keeps crashing right after boot switches to safe mode by itself (`resetlog.py`, `bootcontrol.py`).

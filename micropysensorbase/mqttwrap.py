@@ -253,6 +253,10 @@ def _worker_step() -> None:
         drop_client()
     if config.DISABLE_INET:
         return
+    wifi.periodic_check()
+    act: tuple[str, str | None] | None = wifi.take_action()
+    if act is not None:
+        wifi.run_action(act[0], act[1], watchdog=_beat)  # type: ignore[arg-type]
     if not wifi.wlan.isconnected():
         # the same slot logic as at boot (wifi1 > wifi2 > ...), in safe mode too - before, safe mode
         # never reconnected and normal mode did it in a timer callback, blocking the scheduler.
@@ -401,6 +405,17 @@ def get_feed(feedname: str) -> str:
     fn: str = mos[feedname]  # type: ignore
     _feed_cache[feedname] = format_with_clientid(fn)
     return _feed_cache[feedname]
+
+
+def get_feed_opt(feedname: str, default: str) -> str:
+    """get_feed() for optional keys that old local configs lack"""
+    if feedname in _feed_cache:
+        return _feed_cache[feedname]
+    mos: dict = config.data["mosquitto"]  # type: ignore
+    if feedname not in mos:
+        _feed_cache[feedname] = format_with_clientid(default)
+        return _feed_cache[feedname]
+    return get_feed(feedname)
 
 
 mosquitto_to_send_base_data: dict = {

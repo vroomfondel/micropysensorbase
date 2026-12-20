@@ -32,6 +32,13 @@ _WIFI_CONNECT_TIMEOUT_S: int = config.get_config_data_int(config.data, "wifi_con
 # wifi_select_by_rssi (default false): try the configured SSIDs strongest first
 _WIFI_SELECT_BY_RSSI: bool = config.get_config_data_bool(config.data, "wifi_select_by_rssi") if "wifi_select_by_rssi" in config.data else False
 
+# rescanwifi / switchap (see README "Remote maintenance"); all ints, old local configs lack them
+_ROAM_MIN_GAIN_DB: int = config.get_config_data_int(config.data, "wifi_roam_min_gain_db") if "wifi_roam_min_gain_db" in config.data else 8
+_SWITCH_TIMEOUT_S: int = config.get_config_data_int(config.data, "wifi_switch_timeout_s") if "wifi_switch_timeout_s" in config.data else 20
+_ACTION_MIN_INTERVAL_S: int = config.get_config_data_int(config.data, "wifi_action_min_interval_s") if "wifi_action_min_interval_s" in config.data else 60
+_RESCAN_PERIOD_S: int = config.get_config_data_int(config.data, "wifi_rescan_period_s") if "wifi_rescan_period_s" in config.data else 0
+_RESCAN_BELOW_RSSI: int = config.get_config_data_int(config.data, "wifi_rescan_below_rssi") if "wifi_rescan_below_rssi" in config.data else -75
+
 logger = logging.get_logger(__name__)
 logger.setLevel(logging.DEBUG)
 
@@ -102,9 +109,70 @@ def get_wifi_config() -> dict:
 
     return ret
 
+# BSSID / slot of the last successful wlan.connect() (MicroPython cannot report the BSSID of the current AP)
+connected_bssid: bytes | None = None
+connected_slot: str | None = None
+
+# pending request for the worker thread (last one wins), see request_action()
+_action: tuple[str, str | None] | None = None
+_last_action_ms: int | None = None
+_last_periodic_ms: int | None = None
+
+
+def scan_entries() -> list[tuple[str, bytes, int, int]]:
+    """one scan: (ssid, bssid, rssi, channel) per access point; [] if the scan failed"""
+    entries: list[tuple[str, bytes, int, int]] = []
+    gc.collect()  # scan-ergebnis ist eine groessere allokation
+    try:
+        for ssid_b, bssid_b, channel, RSSI, authmode, hidden in wlan.scan():
+            entries.append((ssid_b.decode("utf-8", "replace"), bssid_b, RSSI, channel))
+    except Exception as scex:
+        logger.error(f"wifi scan failed: {scex}")
+    return entries
+
+
+def best_from_entries(entries: list[tuple[str, bytes, int, int]]) -> dict[str, tuple[int, bytes, int]]:
+    """ssid -> (rssi, bssid, channel) of the strongest access point per SSID"""
+    best: dict[str, tuple[int, bytes, int]] = {}
+    for s_name, bssid_b, RSSI, channel in entries:
+        if s_name not in best or best[s_name][0] < RSSI:
+            best[s_name] = (RSSI, bssid_b, channel)
+    return best
+
+
+def scan_best() -> dict[str, tuple[int, bytes, int]]:
+    return best_from_entries(scan_entries())
+
+
+def all_slots() -> list[tuple[str, str]]:
+    """(slot, ssid) of every configured slot, regardless of retries"""
+    ret: list[tuple[str, str]] = []
+    for w in wlan_scanlist:
+        if w in config.data:
+            ret.append((w, config.get_config_data_str(config.get_config_data_dict(config.data, w), "SSID")))
+    return ret
+
+
+def slot_candidates(best: dict, by_rssi: bool = False) -> list[tuple[str, str, int]]:
+    """(slot, ssid, retries) of the slots with retries > 0 in priority order"""
+    slots: list[tuple[str, str, int]] = []
+    for w in wlan_scanlist:
+        if w not in config.data:
+            continue
+        wd: dict = config.get_config_data_dict(config.data, w)
+        r: int = config.get_config_data_int(wd, "retries")
+        if r <= 0:
+            continue
+        slots.append((w, config.get_config_data_str(wd, "SSID"), r))
+    if by_rssi:
+        # stable sort: visible ones by rssi (strongest first), unseen keep config order behind them
+        slots.sort(key=lambda t: -best[t[1]][0] if t[1] in best else 1000)
+    return slots
+
+
 def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     # global data
-    global wlan, wlan_scanlist, boot_ssd_enabled
+    global wlan, wlan_scanlist, boot_ssd_enabled, connected_bssid, connected_slot
 
     ret: tuple | None = None if not wlan.isconnected() else wlan.ifconfig()
 
@@ -116,6 +184,8 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
     started_ms: int = time.ticks_ms()  # type: ignore[attr-defined]
 
     if not wlan.isconnected():
+        connected_bssid = None  # unknown until the connect below succeeds
+        connected_slot = None
         if is_owner():  # the mqtt worker reconnects: its own crumb, not the one of the main thread
             resetlog.wcrumb("wifi_connect")
         else:
@@ -129,30 +199,11 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
         attempted: bool = False
 
         # one scan per round: best (rssi, bssid) per ssid; within an SSID the strongest BSSID is used
-        best: dict = {}
-        gc.collect()  # scan-ergebnis ist eine groessere allokation
-        try:
-            for ssid_b, bssid_b, channel, RSSI, authmode, hidden in wlan.scan():
-                s_name: str = ssid_b.decode("utf-8", "replace")
-                if s_name not in best or best[s_name][0] < RSSI:
-                    best[s_name] = (RSSI, bssid_b, channel)
-        except Exception as scex:
-            logger.error(f"wifi scan failed: {scex}")
+        best: dict = scan_best()
         if watchdog:
             watchdog.feed()
 
-        slots: list = []  # (slot, ssid, retries)
-        for w in wlan_scanlist:
-            if w not in config.data:
-                continue
-            wd: dict = config.get_config_data_dict(config.data, w)
-            r: int = config.get_config_data_int(wd, "retries")
-            if r <= 0:
-                continue
-            slots.append((w, config.get_config_data_str(wd, "SSID"), r))
-        if by_rssi:
-            # stable sort: visible ones by rssi (strongest first), unseen keep config order behind them
-            slots.sort(key=lambda t: -best[t[1]][0] if t[1] in best else 1000)
+        slots: list = slot_candidates(best, by_rssi)  # (slot, ssid, retries)
         logger.info("wifi candidates: " + ", ".join(
             f"{t[0]}={t[1]}({best[t[1]][0] if t[1] in best else 'not seen'})" for t in slots))
 
@@ -195,6 +246,8 @@ def ensure_wifi(watchdog: machine.WDT|None = None) -> tuple|None:
 
                 if wlan.isconnected():
                     ret = wlan.ifconfig()
+                    connected_bssid = _bssid
+                    connected_slot = w
                     update_udplog()  # new wifi = new network = other receiver address
                     logger.info(f'network config: wlan.ifconfig()={ret}')  # (ip, subnet, gateway, dns)
                     logger.info(f"WIFI-Strength: wlan.status('rssi')={wlan.status('rssi')}")
@@ -310,3 +363,209 @@ def start_web_repl() -> None:
     import webrepl
     webrepl.start(password=config.data["webrepl"]["password"])  #type: ignore
 
+
+
+
+# --- rescanwifi / switchap -----------------------------------------------------------------------
+def request_action(kind: str, arg: str | None) -> None:
+    """kind "rescan" (arg None) or "switch" (arg = slot / ssid / bssid). From timer callbacks: the
+    mqtt worker runs it (mqttwrap._worker_step); without the worker the caller uses run_action()."""
+    global _action
+    _action = (kind, arg)  # last request wins
+
+
+def take_action() -> tuple[str, str | None] | None:
+    global _action
+    act: tuple[str, str | None] | None = _action
+    _action = None
+    return act
+
+
+def current_slot() -> str | None:
+    """slot of the current link; after an auto-reconnect (connected_slot unknown) derived from the SSID"""
+    if connected_slot is not None:
+        return connected_slot
+    try:
+        ssid: str = wlan.config("ssid")
+        for slot, s_ssid in all_slots():
+            if s_ssid == ssid:
+                return slot
+    except Exception as ex:
+        logger.error(f"current_slot failed: {ex}")
+    return None
+
+
+def periodic_check() -> None:
+    """worker thread, every step: request a rescan every wifi_rescan_period_s while in a fallback slot
+    or on a weak link (a node on its preferred wifi with a good link never scans)"""
+    global _action, _last_periodic_ms
+    if _RESCAN_PERIOD_S <= 0 or _action is not None or not wlan.isconnected():
+        return
+    now: int = time.ticks_ms()  # type: ignore[attr-defined]
+    if _last_periodic_ms is None:
+        _last_periodic_ms = now
+        return
+    if time.ticks_diff(now, _last_periodic_ms) < _RESCAN_PERIOD_S * 1000:  # type: ignore[attr-defined]
+        return
+    _last_periodic_ms = now
+    try:
+        cands: list[tuple[str, str, int]] = slot_candidates({})
+        fallback: bool = len(cands) > 0 and current_slot() != cands[0][0]
+        rssi: object = wlan.status("rssi")
+        weak: bool = isinstance(rssi, int) and rssi < _RESCAN_BELOW_RSSI
+        if fallback or weak:
+            logger.info(f"periodic rescan ({fallback=} {weak=})")
+            _action = ("rescan", None)
+    except Exception as ex:
+        logger.error(f"periodic_check failed: {ex}")
+
+
+def _emit(result: dict) -> None:
+    """publish the result (non-retained, qos 0). Worker: queued at the front, goes out after the mqtt
+    reconnect (publish_one from the worker itself would be skipped while the client is dropped)."""
+    import json
+    from . import mqttwrap
+    try:
+        topic: str = mqttwrap.get_feed_opt("wififeed", "esp32/{clientid}/wifi")
+        msg: str = json.dumps(result)
+        logger.info(f"wifi action result: {msg}")
+        if mqttwrap._thread_mode:
+            mqttwrap._requeue_front((topic, msg, 0, False))
+        else:
+            mqttwrap.ensure_mqtt_catch_reset(reset_if_mqtt_fails=False)
+            mqttwrap.publish_one(topic, msg, qos=0, retain=False, reset_if_mqtt_fails=False)
+    except Exception as ex:
+        _out = io.StringIO()
+        sys.print_exception(ex, _out)
+        logger.error(f"wifi action result not sent: {_out.getvalue()}")
+
+
+def _hex(b: bytes) -> str:
+    return ubinascii.hexlify(b).decode()
+
+
+def run_action(kind: str, arg: str | None, watchdog: machine.WDT | None = None) -> None:
+    """execute rescan/switch. Owner thread only (the mqtt worker, or the caller when there is no worker)."""
+    global connected_bssid, connected_slot
+    try:
+        _run_action(kind, arg, watchdog)
+    except Exception as ex:
+        _out = io.StringIO()
+        sys.print_exception(ex, _out)
+        logger.error(f"wifi action {kind} failed: {_out.getvalue()}")
+        try:
+            if not wlan.isconnected():
+                connected_bssid = None
+                connected_slot = None
+        except Exception:
+            pass
+
+
+def _run_action(kind: str, arg: str | None, watchdog: machine.WDT | None) -> None:
+    global _last_action_ms
+    from . import wifiselect
+    if kind != "rescan" and kind != "switch":
+        logger.warning(f"unknown wifi action {kind}")
+        return
+    now: int = time.ticks_ms()  # type: ignore[attr-defined]
+    if _last_action_ms is not None and time.ticks_diff(now, _last_action_ms) < _ACTION_MIN_INTERVAL_S * 1000:  # type: ignore[attr-defined]
+        logger.warning(f"wifi action {kind} dropped: less than {_ACTION_MIN_INTERVAL_S}s since the last one")
+        return
+    _last_action_ms = now
+    if is_owner():
+        resetlog.wcrumb("wifi_action")
+    else:
+        resetlog.crumb("wifi_action")
+
+    result: dict = {"action": kind, "arg": arg, "switched": False, "reason": None}
+    if not wlan.isconnected():
+        result["reason"] = "not connected"  # ensure_wifi() takes over
+        _emit(result)
+        return
+
+    from_slot: str | None = current_slot()
+    from_rssi: int | None = None
+    try:
+        r_obj: object = wlan.status("rssi")
+        from_rssi = r_obj if isinstance(r_obj, int) else None
+        from_ssid: str | None = wlan.config("ssid")
+    except Exception:
+        from_ssid = None
+    result["from"] = {"slot": from_slot, "ssid": from_ssid, "rssi": from_rssi}
+
+    entries: list[tuple[str, bytes, int, int]] = scan_entries()
+    if watchdog:
+        watchdog.feed()
+    if not entries:
+        result["reason"] = "scan failed or empty"
+        _emit(result)
+        return
+    best: dict = best_from_entries(entries)
+
+    choice: tuple | None
+    if kind == "rescan":
+        cands: list[tuple[str, str, int]] = slot_candidates(best, _WIFI_SELECT_BY_RSSI)
+        result["candidates"] = [[c[0], c[1], best[c[1]][0] if c[1] in best else None] for c in cands]
+        # optional arg: min gain in dB for this call ("rescanwifi 3"), "best" = any stronger AP (1 dB)
+        gain: int = _ROAM_MIN_GAIN_DB
+        if arg is not None and arg.strip():
+            a: str = arg.strip().lower()
+            if a == "best":
+                gain = 1
+            else:
+                try:
+                    gain = max(1, int(a))
+                except ValueError:
+                    logger.warning(f"rescanwifi: ignoring argument {arg}")
+        result["min_gain_db"] = gain
+        sel: tuple | None = wifiselect.choose_rescan(
+            cands, best, from_slot, connected_bssid, from_rssi, gain, _WIFI_SELECT_BY_RSSI)
+        choice = (sel[0], sel[1], sel[2], sel[3]) if sel is not None else None
+        result["reason"] = sel[4] if sel is not None else "no better access point"
+    else:
+        choice = wifiselect.resolve_switch_target(arg, all_slots(), best, entries)
+        result["reason"] = "forced" if choice is not None else "target not found in scan or config"
+    entries = []  # free before the connect
+    gc.collect()
+    if choice is None:
+        logger.info(f"wifi action {kind}: staying ({result['reason']})")
+        _emit(result)
+        return
+
+    slot, ssid, bssid, rssi = choice
+    result["to"] = {"slot": slot, "ssid": ssid, "bssid": _hex(bssid), "rssi": rssi}
+    result["switched"] = _switch(slot, ssid, bssid, watchdog)
+    if not result["switched"]:
+        result["reason"] = f"connect timeout after {_SWITCH_TIMEOUT_S}s"
+    _emit(result)
+
+
+def _switch(slot: str, ssid: str, bssid: bytes, watchdog: machine.WDT | None) -> bool:
+    """only called with a target that is in the scan. On timeout: disconnect, ensure_wifi() takes over."""
+    global connected_bssid, connected_slot
+    from . import mqttwrap
+    pw: str = config.get_config_data_str(config.get_config_data_dict(config.data, slot), "password")
+    logger.info(f"switching to {slot} {ssid} bssid={_hex(bssid)}")
+    mqttwrap.drop_client()
+    wlan.disconnect()
+    connected_bssid = None
+    connected_slot = None
+    wlan.connect(ssid, pw, bssid=bssid)
+    for _ in range(_SWITCH_TIMEOUT_S):
+        if watchdog:
+            watchdog.feed()
+        if wlan.isconnected():
+            break
+        time.sleep(1)  # type: ignore[attr-defined]
+    if watchdog:
+        watchdog.feed()
+    if not wlan.isconnected():
+        logger.warning("switch failed, disconnecting; the normal wifi loop takes over")
+        wlan.disconnect()
+        return False
+    connected_bssid = bssid
+    connected_slot = slot
+    update_udplog()  # new network = other log receiver
+    mqttwrap._connect_backoff_ms = 0  # try the broker right away
+    logger.info(f"switched: wlan.ifconfig()={wlan.ifconfig()}")
+    return True

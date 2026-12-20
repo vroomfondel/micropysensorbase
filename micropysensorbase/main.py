@@ -166,6 +166,15 @@ def diag() -> None:
     resetlog.set_diag(d)
 
 
+def wifi_command(kind: str, arg: str | None) -> None:
+    """rescanwifi / switchap: the mqtt worker thread executes it; without the worker we run it here"""
+    wifi.request_action(kind, arg)
+    if not mqttwrap._thread_mode:
+        act: tuple[str, str | None] | None = wifi.take_action()
+        if act is not None:
+            wifi.run_action(act[0], act[1], watchdog=WATCHDOG)
+
+
 def check_msgs(_: object=None) -> None:
     global lock, DISABLE_INET, WATCHDOG
 
@@ -231,9 +240,11 @@ def check_msgs(_: object=None) -> None:
                     logger.info("reboot command received...")
                     reboot_trigger()
                 elif cmd == "switchap":
-                    logger.info("switchap command received...")
+                    logger.info(f"switchap command received arg={ts_cmd_arg[2]}")
+                    wifi_command("switch", ts_cmd_arg[2])
                 elif cmd == "rescanwifi":
                     logger.info("rescanwifi command received...")
+                    wifi_command("rescan", ts_cmd_arg[2])
                 elif cmd in ("safe", "nomeasure", "normal", "update"):
                     # non-retained only (sub_cb drops retained commands): publish the retained
                     # bootcontrol message and reboot; the boot path applies it
@@ -489,6 +500,10 @@ def safe_job(_: object = None) -> None:
                 cmd: str = ts_cmd_arg[1]
                 if cmd == "reboot" or cmd == "reset":
                     reboot_trigger()
+                elif cmd == "switchap":
+                    wifi_command("switch", ts_cmd_arg[2])
+                elif cmd == "rescanwifi":
+                    wifi_command("rescan", ts_cmd_arg[2])
                 elif cmd in ("safe", "nomeasure", "normal", "update"):
                     bootcontrol.command(cmd)
                 else:
