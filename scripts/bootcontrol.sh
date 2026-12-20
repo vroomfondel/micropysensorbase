@@ -7,9 +7,11 @@
 #   scripts/bootcontrol.sh mynode update -y            # always one-shot
 #   scripts/bootcontrol.sh mynode normal               # clear (empty retained payload); same: clear
 #   scripts/bootcontrol.sh mynode send reboot          # non-retained, to the running node (control topic)
+#   scripts/bootcontrol.sh mynode send switchap wifi2  # with argument (slot, "SSID with spaces", bssid)
+#   scripts/bootcontrol.sh mynode send rescanwifi best
 #   scripts/bootcontrol.sh mynode safe --dry-run       # print topic/payload only
 #
-# Commands: show | normal | clear | nomeasure | safe | update | send <word>
+# Commands: show | normal | clear | nomeasure | safe | update | send <word> [<arg>]
 # Options:  --once  --config <file>  --dry-run  -y  -h|--help
 # Default config: esp32config.<hostname>.local.json, else esp32config.local.json
 # Topics (clientid = esp32_<mac>) come from .mosquitto.{bootcontrol,control,status,lwt}feed if present,
@@ -22,7 +24,7 @@ cd "$(dirname "$0")/.."
 die() { echo "ERROR: $*" >&2; exit 1; }
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
-NAME=""; CMD=""; WORD=""; CONFIG=""; ONCE=false; DRY=false; YES=false
+NAME=""; CMD=""; WORD=""; ARG=""; CONFIG=""; ONCE=false; DRY=false; YES=false
 POS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -40,11 +42,18 @@ done
 NAME="${POS[0]}"; CMD="${POS[1]}"
 case "$CMD" in
     show|normal|clear|nomeasure|safe|update) [ ${#POS[@]} -eq 2 ] || die "unexpected argument ${POS[2]}" ;;
-    send) [ ${#POS[@]} -eq 3 ] || die "usage: send <word>"; WORD="${POS[2]}" ;;
+    send) [ ${#POS[@]} -eq 3 ] || [ ${#POS[@]} -eq 4 ] || die "usage: send <word> [<arg>]"
+          WORD="${POS[2]}"; [ ${#POS[@]} -lt 4 ] || ARG="${POS[3]}" ;;
     *) die "unknown command \"$CMD\" (show|normal|clear|nomeasure|safe|update|send)" ;;
 esac
 [[ "$NAME" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid hostname \"$NAME\""
-if [ "$CMD" = send ]; then [[ "$WORD" =~ ^[A-Za-z0-9_-]+$ ]] || die "invalid word \"$WORD\""; fi
+if [ "$CMD" = send ]; then [[ "$WORD" =~ ^[A-Za-z0-9_-]+$ ]] || die "invalid word \"$WORD\""
+    # the device splits at the first whitespace: the rest is the argument (may contain spaces, e.g. an SSID)
+    if [ ${#POS[@]} -eq 4 ]; then
+        [ -n "$ARG" ] || die "empty argument"
+        if [[ "$ARG" =~ [[:cntrl:]] ]]; then die "invalid argument (control character)"; fi
+    fi
+fi
 
 for c in jq mosquitto_sub mosquitto_pub; do command -v "$c" >/dev/null || die "$c not installed"; done
 
@@ -114,7 +123,7 @@ publish() { # <topic> <payload> <retain true|false>
 
 case "$CMD" in
     show) show ;;
-    send) publish "$T_CTRL" "$WORD" false ;;
+    send) publish "$T_CTRL" "$WORD${ARG:+ $ARG}" false ;;
     normal|clear) publish "$T_BOOT" "" true
         $DRY || { v=$(get "$T_BOOT"); echo "readback: ${v:-(empty, instruction cleared)}"; } ;;
     nomeasure|safe|update)

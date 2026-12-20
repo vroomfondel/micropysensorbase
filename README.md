@@ -168,7 +168,7 @@ Re-run it after every change to the fleet config.
 
 ### Remote maintenance
 
-* `scripts/bootcontrol.sh mynode show|safe|nomeasure|update|normal|send <word>` - set the boot mode of a node
+* `scripts/bootcontrol.sh mynode show|safe|nomeasure|update|normal|send <word> [<arg>]` - set the boot mode of a node
   through a retained MQTT message, or send a command (`reboot`, `switchap`, `rescanwifi`) to the running node
 * `deploy_webrepl.sh` - compile and upload single modules or everything to a running node
 * `scripts/udplog_receiver.py` - receive the optional UDP copy of the log (config section `udplog`,
@@ -177,7 +177,7 @@ Re-run it after every change to the fleet config.
 #### Changing the wifi of a running node (`rescanwifi`, `switchap`)
 
 A node only chooses its wifi while it is disconnected, so after a short outage of `wifi1` it can stay on
-`wifi2` until the next reboot. Two commands on the `controlfeed` (`scripts/bootcontrol.sh mynode send <command>`)
+`wifi2` until the next reboot. Two commands on the `controlfeed` (`scripts/bootcontrol.sh mynode send <command> [<arg>]`)
 fix that without a reboot. The mqtt worker thread executes them (without the worker, the command handler does).
 
 * `rescanwifi` - scan once and switch only if it is better: a slot with higher priority is visible (or, with
