@@ -204,6 +204,10 @@ message on `mosquitto.wififeed` (optional, default `esp32/{clientid}/wifi`):
  "candidates": [["wifi1", "mainnet", -64], ["wifi2", "fallbacknet", -88]]}
 ```
 
+`scripts/wificmd.sh` sends the command and prints that answer:
+
+[<img src="media/Bildschirmfoto_wificmd_rescan.png" width="650">](media/Bildschirmfoto_wificmd_rescan.png)
+
 Config keys (all integers, top level of the config):
 
 | key                          | default | meaning                                                                      |
